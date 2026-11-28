@@ -87,7 +87,7 @@ export default function UserLogin({ onLoginSuccess }) {
             if (meRes?.user) {
               resolvedUser = meRes.user;
             }
-          } catch (_) {}
+          } catch (_) { }
         }
       }
       userStore.set('profile', resolvedUser);

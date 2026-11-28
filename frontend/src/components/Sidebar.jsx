@@ -152,10 +152,10 @@ export default function Sidebar({ isOpen, isCollapsed, onToggleCollapse, onClose
                   title={isCollapsed ? item.label : undefined}
                 >
                   <span className="admin-nav-icon">
-                    <Icon size={17} strokeWidth={active ? 2.2 : 1.9} />
+                    <Icon size={17} strokeWidth={2} />
                   </span>
                   {!isCollapsed && (
-                    <span className="admin-nav-label" style={{ fontWeight: active ? '650' : '500' }}>
+                    <span className="admin-nav-label">
                       {item.label}
                     </span>
                   )}
