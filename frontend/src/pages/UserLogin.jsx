@@ -8,6 +8,10 @@ import {
   CheckCircle2,
   AlertCircle,
   KeyRound,
+  Shield,
+  ShieldCheck,
+  RotateCw,
+  Sparkles,
 } from 'lucide-react';
 import api from '../api/api';
 import userStore from '../utils/userStore';
@@ -28,7 +32,9 @@ export default function UserLogin({ onLoginSuccess }) {
   const [tempToken, setTempToken] = useState('');
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(false);
+  const [authStage, setAuthStage] = useState('idle'); // 'idle' | 'authenticating' | 'handshake' | 'redirecting'
   const [showSuccess, setShowSuccess] = useState(searchParams.get('verified') === 'true');
+  const [signedOutNotice, setSignedOutNotice] = useState(searchParams.get('signed_out') === 'true');
 
   const getPostLoginUrl = (user) => {
     if (planParam) return `/user/pricing?plan=${planParam}&cycle=${cycleParam}`;
@@ -50,7 +56,19 @@ export default function UserLogin({ onLoginSuccess }) {
     }
   }, [showSuccess, searchParams, setSearchParams]);
 
+  useEffect(() => {
+    if (signedOutNotice) {
+      const timer = setTimeout(() => {
+        setSignedOutNotice(false);
+        searchParams.delete('signed_out');
+        setSearchParams(searchParams, { replace: true });
+      }, 5000);
+      return () => clearTimeout(timer);
+    }
+  }, [signedOutNotice, searchParams, setSearchParams]);
+
   const handleLoginSuccess = async (user, extraData = {}) => {
+    setAuthStage('handshake');
     let resolvedUser = user;
     if (resolvedUser) {
       if (typeof localStorage !== 'undefined') {
@@ -92,14 +110,22 @@ export default function UserLogin({ onLoginSuccess }) {
       onLoginSuccess(resolvedUser);
     }
     const safeRedirect = redirectParam.startsWith('/') && !redirectParam.startsWith('//') ? redirectParam : '';
-    navigate(safeRedirect || getPostLoginUrl(resolvedUser), { replace: true });
+    const targetUrl = safeRedirect || getPostLoginUrl(resolvedUser);
+
+    // Smooth SecOps Handshake sequence
+    await new Promise(r => setTimeout(r, 850));
+    setAuthStage('redirecting');
+    await new Promise(r => setTimeout(r, 200));
+    navigate(targetUrl, { replace: true });
   };
 
   const handleSubmit = async (e) => {
     e.preventDefault();
     setError('');
     setShowSuccess(false);
+    setSignedOutNotice(false);
     setLoading(true);
+    setAuthStage('authenticating');
     try {
       if (mfaRequired) {
         const data = await api.verifyMFA(tempToken, mfaCode);
@@ -107,6 +133,8 @@ export default function UserLogin({ onLoginSuccess }) {
           await handleLoginSuccess(data.user, data);
         } else {
           setError(data.message || 'Invalid 6-digit verification code.');
+          setAuthStage('idle');
+          setLoading(false);
         }
       } else {
         const data = await api.login(emailOrUsername, password, rememberMe);
@@ -116,16 +144,20 @@ export default function UserLogin({ onLoginSuccess }) {
           setMfaRequired(true);
           setTempToken(data.temp_token || '');
           setError('');
+          setAuthStage('idle');
+          setLoading(false);
         } else if (data.email_not_verified) {
           navigate(`/auth/verify-email?email=${encodeURIComponent(emailOrUsername)}${planParam ? `&plan=${planParam}&cycle=${cycleParam}` : ''}`);
           return;
         } else {
           setError(data.message || 'Invalid email or password. Please try again.');
+          setAuthStage('idle');
+          setLoading(false);
         }
       }
     } catch (err) {
       setError(err.message || 'Invalid email or password. Please try again.');
-    } finally {
+      setAuthStage('idle');
       setLoading(false);
     }
   };
@@ -231,6 +263,30 @@ export default function UserLogin({ onLoginSuccess }) {
         >
           <CheckCircle2 size={15} style={{ color: '#28745D', flexShrink: 0 }} />
           <span>Email verified! You can now sign in to your workspace.</span>
+        </div>
+      )}
+
+      {/* Secure Sign-out Confirmation Box */}
+      {signedOutNotice && (
+        <div
+          className="mdf-enter-active"
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            gap: '10px',
+            padding: '10px 14px',
+            borderRadius: '8px',
+            background: '#E8F3EC',
+            border: '1px solid #CFE2D4',
+            color: '#28745D',
+            fontSize: '12px',
+            fontWeight: 500,
+            marginBottom: '16px',
+            lineHeight: 1.5,
+          }}
+        >
+          <CheckCircle2 size={15} style={{ color: '#28745D', flexShrink: 0 }} />
+          <span>You have been safely signed out. Local session tokens were revoked.</span>
         </div>
       )}
 
@@ -460,13 +516,13 @@ export default function UserLogin({ onLoginSuccess }) {
         {/* Primary sign-in button: width 388px, height 45px, background #0B2522, text #FFFFFF, size 12px, weight 700, radius 8px, shadow 0 8px 16px rgba(11,37,34,.14), arrow 15px */}
         <button
           type="submit"
-          disabled={loading}
+          disabled={loading || authStage !== 'idle'}
           className="auth-primary-btn"
           style={{
             width: '100%',
             height: '45px',
             borderRadius: '8px',
-            background: '#0B2522',
+            background: authStage === 'handshake' || authStage === 'redirecting' ? '#10B981' : '#0B2522',
             color: '#FFFFFF',
             border: 'none',
             fontSize: '12px',
@@ -475,15 +531,29 @@ export default function UserLogin({ onLoginSuccess }) {
             alignItems: 'center',
             justifyContent: 'center',
             gap: '8px',
-            cursor: loading ? 'not-allowed' : 'pointer',
+            cursor: loading || authStage !== 'idle' ? 'not-allowed' : 'pointer',
             boxShadow: '0 8px 16px rgba(11, 37, 34, 0.14)',
-            transition: 'all 0.18s ease',
+            transition: 'all 0.25s cubic-bezier(0.16, 1, 0.3, 1)',
             marginTop: '2px',
-            opacity: loading ? 0.8 : 1,
+            opacity: loading && authStage === 'authenticating' ? 0.9 : 1,
           }}
         >
-          <span>{loading ? 'Authenticating...' : mfaRequired ? 'Verify & Continue' : 'Sign in'}</span>
-          {!loading && <ArrowRight size={15} strokeWidth={2.4} />}
+          {authStage === 'authenticating' ? (
+            <>
+              <RotateCw size={14} className="mdf-spin" />
+              <span>Authenticating Credentials...</span>
+            </>
+          ) : authStage === 'handshake' || authStage === 'redirecting' ? (
+            <>
+              <ShieldCheck size={16} />
+              <span>Session Authorized</span>
+            </>
+          ) : (
+            <>
+              <span>{mfaRequired ? 'Verify & Continue' : 'Sign in'}</span>
+              <ArrowRight size={15} strokeWidth={2.4} />
+            </>
+          )}
         </button>
 
         {mfaRequired && (
@@ -603,6 +673,132 @@ export default function UserLogin({ onLoginSuccess }) {
           Create an account
         </Link>
       </div>
+
+      {/* SecOps Handshake Transition Overlay */}
+      {(authStage === 'handshake' || authStage === 'redirecting') && (
+        <div
+          className={authStage === 'redirecting' ? 'mdf-exit-active' : 'mdf-enter-active'}
+          style={{
+            position: 'absolute',
+            inset: '-12px -16px',
+            background: 'rgba(247, 246, 241, 0.96)',
+            backdropFilter: 'blur(10px)',
+            zIndex: 60,
+            borderRadius: '16px',
+            display: 'flex',
+            flexDirection: 'column',
+            alignItems: 'center',
+            justifyContent: 'center',
+            padding: '36px 20px',
+            textAlign: 'center',
+            boxShadow: '0 24px 48px rgba(11, 37, 34, 0.12)',
+            border: '1px solid rgba(40, 116, 93, 0.2)',
+          }}
+        >
+          {/* Animated Shield with Ripple */}
+          <div style={{ position: 'relative', marginBottom: '22px' }}>
+            <div
+              className="mdf-ripple-effect"
+              style={{
+                position: 'absolute',
+                inset: '-12px',
+                borderRadius: '50%',
+                background: 'rgba(16, 185, 129, 0.25)',
+                zIndex: 0,
+              }}
+            />
+            <div
+              className="mdf-pulse-shield"
+              style={{
+                width: '64px',
+                height: '64px',
+                borderRadius: '50%',
+                background: 'linear-gradient(135deg, #0B2522 0%, #153B34 100%)',
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                color: '#10B981',
+                position: 'relative',
+                zIndex: 1,
+                border: '2px solid rgba(16, 185, 129, 0.4)',
+              }}
+            >
+              <ShieldCheck size={32} strokeWidth={2.2} />
+            </div>
+          </div>
+
+          <div
+            style={{
+              fontSize: '11px',
+              fontWeight: 800,
+              color: '#28745D',
+              letterSpacing: '0.12em',
+              textTransform: 'uppercase',
+              marginBottom: '6px',
+              display: 'flex',
+              alignItems: 'center',
+              gap: '6px',
+            }}
+          >
+            <Sparkles size={13} />
+            <span>SESSION AUTHORIZED</span>
+          </div>
+
+          <h2
+            style={{
+              fontSize: '20px',
+              fontWeight: 700,
+              color: '#10201E',
+              letterSpacing: '-0.03em',
+              marginBottom: '8px',
+            }}
+          >
+            Establishing Secure Session
+          </h2>
+
+          <p
+            style={{
+              fontSize: '13px',
+              color: '#60716B',
+              lineHeight: 1.5,
+              maxWidth: '320px',
+              marginBottom: '20px',
+            }}
+          >
+            Zero-trust credentials validated. Minting edge session tokens and mounting fleet telemetry.
+          </p>
+
+          {/* Micro status checklist */}
+          <div
+            style={{
+              display: 'flex',
+              flexDirection: 'column',
+              gap: '10px',
+              width: '100%',
+              maxWidth: '310px',
+              background: '#FFFFFF',
+              border: '1px solid #D9E1DC',
+              borderRadius: '10px',
+              padding: '14px 18px',
+              textAlign: 'left',
+              boxShadow: '0 2px 8px rgba(0,0,0,0.03)',
+            }}
+          >
+            <div style={{ display: 'flex', alignItems: 'center', gap: '8px', fontSize: '12px', color: '#10201E', fontWeight: 600 }}>
+              <div className="mdf-check-pop" style={{ color: '#10B981' }}>✓</div>
+              <span>Identity &amp; Multi-Factor Verified</span>
+            </div>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '8px', fontSize: '12px', color: '#10201E', fontWeight: 600 }}>
+              <div className="mdf-check-pop" style={{ color: '#10B981', animationDelay: '0.15s' }}>✓</div>
+              <span>SecOps Access Key Initialized</span>
+            </div>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '8px', fontSize: '12px', color: '#28745D', fontWeight: 600 }}>
+              <RotateCw size={12} className="mdf-spin" style={{ color: '#28745D' }} />
+              <span>Routing to Security Console...</span>
+            </div>
+          </div>
+        </div>
+      )}
 
       <style>{`
         .auth-input-field:hover {

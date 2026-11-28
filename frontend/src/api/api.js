@@ -500,6 +500,7 @@ export const api = {
 
   adminGetTenantWebsites: () => apiCall('/api/v1/admin/websites'),
   adminDeleteTenantWebsite: (id) => apiCall(`/api/v1/admin/websites/${id}`, { method: 'DELETE' }),
+  adminBulkWebsiteAction: (data) => apiCall('/api/v1/admin/websites/bulk-action', { method: 'POST', body: JSON.stringify(data) }),
   adminUpdateWebsiteWafMode: (id, waf_mode) => apiCall(`/api/v1/admin/websites/${id}/waf_mode`, { method: 'PUT', body: JSON.stringify({ waf_mode }) }),
   adminPingWebsite: (id) => apiCall(`/api/v1/admin/websites/${id}/ping`, { method: 'POST' }),
 

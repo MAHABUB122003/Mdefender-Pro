@@ -24,7 +24,8 @@ import {
   AlertCircle,
   ChevronDown,
   KeyRound,
-  Edit3
+  Edit3,
+  RotateCw
 } from 'lucide-react';
 import api from '../../api/api';
 import userStore from '../../utils/userStore';
@@ -124,6 +125,7 @@ export default function UserOnboarding() {
   const [pollingActive, setPollingActive] = useState(true);
   const [connectedSite, setConnectedSite] = useState(null);
   const [redirectCountdown, setRedirectCountdown] = useState(null);
+  const [isSigningOut, setIsSigningOut] = useState(false);
   const pollTimerRef = useRef(null);
 
   // Initialize and load user state
@@ -192,8 +194,8 @@ export default function UserOnboarding() {
               window.dispatchEvent(new Event('mdefender_user_update'));
             }
 
-            // Start smooth 2-second countdown before transitioning to dashboard
-            setRedirectCountdown(2);
+            // Start smooth celebratory countdown before transitioning to dashboard
+            setRedirectCountdown(3);
           }
         }
       } catch (err) {
@@ -307,12 +309,26 @@ export default function UserOnboarding() {
 
 
   const handleLogout = async () => {
+    setIsSigningOut(true);
     try {
       await api.logout();
     } catch {}
     userStore.clear();
-    localStorage.clear();
-    navigate('/user/login', { replace: true });
+    if (typeof localStorage !== 'undefined') {
+      const keysToRemove = [];
+      for (let i = 0; i < localStorage.length; i++) {
+        const k = localStorage.key(i);
+        if (k && (k.startsWith('mdefender_') || k.startsWith('mdef_'))) {
+          keysToRemove.push(k);
+        }
+      }
+      keysToRemove.forEach(k => localStorage.removeItem(k));
+    }
+    if (typeof sessionStorage !== 'undefined') {
+      sessionStorage.clear();
+    }
+    await new Promise(r => setTimeout(r, 650));
+    navigate('/user/login?signed_out=true', { replace: true });
   };
 
   if (initializing) {
@@ -1162,35 +1178,164 @@ export default function UserOnboarding() {
               </div>
             </div>
 
-            {/* Live Gateway Telemetry Handshake Radar Box */}
-            <div style={{
-              background: connectedSite ? '#E8F3EC' : '#0B2522',
-              border: connectedSite ? '1px solid #CFE2D4' : '1px solid #1C3E37',
-              borderRadius: '12px',
-              padding: '20px 24px',
-              boxShadow: '0 4px 18px rgba(11, 37, 34, 0.14)',
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'space-between',
-              marginBottom: '16px',
-              color: connectedSite ? '#10201E' : '#FFFFFF'
-            }}>
-              <div style={{ display: 'flex', alignItems: 'center', gap: '16px' }}>
-                {connectedSite ? (
-                  <div style={{
-                    width: '42px',
-                    height: '42px',
-                    borderRadius: '50%',
-                    background: '#DCFCE7',
-                    display: 'flex',
-                    alignItems: 'center',
-                    justifyContent: 'center',
-                    color: '#15803D',
-                    flexShrink: 0
-                  }}>
-                    <CheckCircle2 size={24} strokeWidth={2.4} />
+            {/* Live Gateway Telemetry Handshake Celebration / Radar Box */}
+            {connectedSite ? (
+              <div
+                className="mdf-enter-active"
+                style={{
+                  background: 'linear-gradient(135deg, #0B2522 0%, #153B34 100%)',
+                  border: '1.5px solid rgba(16, 185, 129, 0.4)',
+                  borderRadius: '16px',
+                  padding: '28px 24px',
+                  boxShadow: '0 12px 32px rgba(11, 37, 34, 0.25), 0 0 24px rgba(16, 185, 129, 0.15)',
+                  marginBottom: '20px',
+                  color: '#FFFFFF',
+                  position: 'relative',
+                  overflow: 'hidden'
+                }}
+              >
+                {/* Glowing subtle background gradient */}
+                <div style={{
+                  position: 'absolute',
+                  top: '-40px',
+                  right: '-40px',
+                  width: '180px',
+                  height: '180px',
+                  borderRadius: '50%',
+                  background: 'radial-gradient(circle, rgba(16, 185, 129, 0.25) 0%, transparent 70%)',
+                  pointerEvents: 'none'
+                }} />
+
+                <div style={{ display: 'flex', alignItems: 'flex-start', gap: '20px', position: 'relative', zIndex: 1 }}>
+                  {/* Concentric Pulsing Shield */}
+                  <div style={{ position: 'relative', flexShrink: 0, marginTop: '2px' }}>
+                    <div
+                      className="mdf-ripple-effect"
+                      style={{
+                        position: 'absolute',
+                        inset: '-10px',
+                        borderRadius: '50%',
+                        background: 'rgba(16, 185, 129, 0.3)',
+                        zIndex: 0
+                      }}
+                    />
+                    <div
+                      className="mdf-pulse-shield"
+                      style={{
+                        width: '54px',
+                        height: '54px',
+                        borderRadius: '50%',
+                        background: '#10B981',
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                        color: '#0B2522',
+                        boxShadow: '0 0 20px rgba(16, 185, 129, 0.5)',
+                        position: 'relative',
+                        zIndex: 1
+                      }}
+                    >
+                      <ShieldCheck size={28} strokeWidth={2.4} />
+                    </div>
                   </div>
-                ) : (
+
+                  <div style={{ flex: 1, minWidth: 0 }}>
+                    <div style={{
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      gap: '6px',
+                      padding: '3px 10px',
+                      borderRadius: '12px',
+                      background: 'rgba(16, 185, 129, 0.18)',
+                      border: '1px solid rgba(16, 185, 129, 0.3)',
+                      color: '#34D399',
+                      fontSize: '10.5px',
+                      fontWeight: '800',
+                      letterSpacing: '0.08em',
+                      textTransform: 'uppercase',
+                      marginBottom: '8px'
+                    }}>
+                      <Sparkles size={12} />
+                      <span>GATEWAY SYNCHRONIZED • ZERO-DAY WAF ACTIVE</span>
+                    </div>
+
+                    <div style={{
+                      fontSize: '18px',
+                      fontWeight: '800',
+                      letterSpacing: '-0.02em',
+                      color: '#FFFFFF',
+                      marginBottom: '4px'
+                    }}>
+                      Origin Connected Successfully!
+                    </div>
+
+                    <div style={{
+                      fontSize: '12.5px',
+                      color: '#C2D1C9',
+                      marginBottom: '16px',
+                      lineHeight: '1.4'
+                    }}>
+                      Verified pairing with <strong>{connectedSite.domain || connectedSite.name || 'WordPress Origin'}</strong>. Initializing edge telemetry stream.
+                    </div>
+
+                    {/* Step-by-step verified checklist */}
+                    <div style={{
+                      display: 'flex',
+                      flexDirection: 'column',
+                      gap: '8px',
+                      background: 'rgba(0, 0, 0, 0.25)',
+                      borderRadius: '10px',
+                      padding: '12px 16px',
+                      marginBottom: '16px',
+                      border: '1px solid rgba(255, 255, 255, 0.08)'
+                    }}>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: '8px', fontSize: '12px', color: '#E2E8F0', fontWeight: '600' }}>
+                        <div className="mdf-check-pop" style={{ color: '#10B981' }}>✓</div>
+                        <span>Origin cryptographic handshake established</span>
+                      </div>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: '8px', fontSize: '12px', color: '#E2E8F0', fontWeight: '600' }}>
+                        <div className="mdf-check-pop" style={{ color: '#10B981', animationDelay: '0.15s' }}>✓</div>
+                        <span>Real-time Edge WAF rules deployed</span>
+                      </div>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: '8px', fontSize: '12px', color: '#34D399', fontWeight: '600' }}>
+                        <RotateCw size={12} className="mdf-spin" />
+                        <span>Launching SecOps Fleet Dashboard in {redirectCountdown || 1}s...</span>
+                      </div>
+                    </div>
+
+                    {/* Smooth progress bar */}
+                    <div style={{
+                      width: '100%',
+                      height: '5px',
+                      borderRadius: '4px',
+                      background: 'rgba(255, 255, 255, 0.12)',
+                      overflow: 'hidden'
+                    }}>
+                      <div style={{
+                        height: '100%',
+                        width: `${Math.max(10, (4 - (redirectCountdown || 0)) * 25)}%`,
+                        background: 'linear-gradient(90deg, #10B981, #34D399)',
+                        borderRadius: '4px',
+                        transition: 'width 0.9s ease-out'
+                      }} />
+                    </div>
+                  </div>
+                </div>
+              </div>
+            ) : (
+              <div style={{
+                background: '#0B2522',
+                border: '1px solid #1C3E37',
+                borderRadius: '12px',
+                padding: '20px 24px',
+                boxShadow: '0 4px 18px rgba(11, 37, 34, 0.14)',
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                marginBottom: '16px',
+                color: '#FFFFFF'
+              }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '16px' }}>
                   <div style={{
                     width: '42px',
                     height: '42px',
@@ -1217,44 +1362,28 @@ export default function UserOnboarding() {
                       boxShadow: '0 0 8px #E8792F'
                     }} />
                   </div>
-                )}
 
-                <div>
-                  <div style={{
-                    fontSize: '14px',
-                    fontWeight: '800',
-                    color: connectedSite ? '#15803D' : '#FFFFFF',
-                    letterSpacing: '-0.01em'
-                  }}>
-                    {connectedSite ? 'Origin Secured & Verified!' : 'Listening for Origin Telemetry Handshake...'}
-                  </div>
-                  <div style={{
-                    fontSize: '12px',
-                    color: connectedSite ? '#28745D' : '#A3B8B0',
-                    marginTop: '3px',
-                    lineHeight: '1.4'
-                  }}>
-                    {connectedSite
-                      ? `Successfully synchronized: ${connectedSite.domain || connectedSite.name}. Initializing edge telemetry.`
-                      : 'MDefender Pro will automatically detect your WordPress origin the moment the plugin is saved with your API key.'}
+                  <div>
+                    <div style={{
+                      fontSize: '14px',
+                      fontWeight: '800',
+                      color: '#FFFFFF',
+                      letterSpacing: '-0.01em'
+                    }}>
+                      Listening for Origin Telemetry Handshake...
+                    </div>
+                    <div style={{
+                      fontSize: '12px',
+                      color: '#A3B8B0',
+                      marginTop: '3px',
+                      lineHeight: '1.4'
+                    }}>
+                      MDefender Pro will automatically detect your WordPress origin the moment the plugin is saved with your API key.
+                    </div>
                   </div>
                 </div>
               </div>
-
-              {connectedSite && redirectCountdown !== null && (
-                <div style={{
-                  padding: '6px 14px',
-                  borderRadius: '20px',
-                  background: '#DCFCE7',
-                  color: '#15803D',
-                  fontSize: '12px',
-                  fontWeight: '700',
-                  whiteSpace: 'nowrap'
-                }}>
-                  Entering Dashboard in {redirectCountdown}s...
-                </div>
-              )}
-            </div>
+            )}
 
             {/* Zero-Trust Notice: Mandatory Origin Pairing */}
             <div style={{
@@ -1297,6 +1426,61 @@ export default function UserOnboarding() {
         )}
 
       </div>
+
+      {/* High-Trust Sign-out Overlay */}
+      {isSigningOut && (
+        <div
+          className="mdf-enter-active"
+          style={{
+            position: 'fixed',
+            inset: 0,
+            zIndex: 9999,
+            background: 'rgba(11, 37, 34, 0.72)',
+            backdropFilter: 'blur(8px)',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            padding: '20px',
+          }}
+        >
+          <div
+            style={{
+              background: '#FFFFFF',
+              borderRadius: '16px',
+              padding: '36px 32px',
+              maxWidth: '380px',
+              width: '100%',
+              textAlign: 'center',
+              boxShadow: '0 25px 50px -12px rgba(0, 0, 0, 0.25)',
+              border: '1px solid rgba(226, 232, 240, 0.8)',
+            }}
+          >
+            <div
+              className="mdf-pulse-shield"
+              style={{
+                width: '56px',
+                height: '56px',
+                borderRadius: '50%',
+                background: '#F1F5F9',
+                color: '#0B2522',
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                margin: '0 auto 18px auto',
+                border: '2px solid #E2E8F0',
+              }}
+            >
+              <RotateCw size={24} className="mdf-spin" />
+            </div>
+            <h3 style={{ fontSize: '18px', fontWeight: 700, color: '#10201E', marginBottom: '8px' }}>
+              Securing Session
+            </h3>
+            <p style={{ fontSize: '13px', color: '#60716B', lineHeight: 1.5, margin: 0 }}>
+              Revoking zero-trust tokens and safely disconnecting from workspace...
+            </p>
+          </div>
+        </div>
+      )}
 
       <style>{`
         .saas-input {

@@ -4090,6 +4090,129 @@ body {
   animation: mdfFadeIn 0.22s cubic-bezier(0.16, 1, 0.3, 1);
 }
 
+/* ==========================================================================
+   MDefender Pro Enterprise Micro-Animations & Handoff Transitions
+   Hardware-accelerated 60fps transitions for Auth, Onboarding & Sign-Out
+   ========================================================================== */
+@keyframes mdfPulseGlow {
+  0%, 100% {
+    box-shadow: 0 0 0 0 rgba(16, 185, 129, 0.4), 0 0 25px rgba(16, 185, 129, 0.15);
+    transform: scale(1);
+  }
+  50% {
+    box-shadow: 0 0 0 16px rgba(16, 185, 129, 0), 0 0 40px rgba(16, 185, 129, 0.35);
+    transform: scale(1.03);
+  }
+}
+
+@keyframes mdfPulseGlowCyan {
+  0%, 100% {
+    box-shadow: 0 0 0 0 rgba(6, 182, 212, 0.4), 0 0 25px rgba(6, 182, 212, 0.15);
+    transform: scale(1);
+  }
+  50% {
+    box-shadow: 0 0 0 16px rgba(6, 182, 212, 0), 0 0 40px rgba(6, 182, 212, 0.35);
+    transform: scale(1.03);
+  }
+}
+
+@keyframes mdfFadeInUp {
+  0% {
+    opacity: 0;
+    transform: translateY(14px) scale(0.99);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes mdfFadeOutScale {
+  0% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  100% {
+    opacity: 0;
+    transform: scale(0.97);
+  }
+}
+
+@keyframes mdfSpinSmooth {
+  0% { transform: rotate(0deg); }
+  100% { transform: rotate(360deg); }
+}
+
+@keyframes mdfRippleExpand {
+  0% {
+    transform: scale(0.85);
+    opacity: 0.8;
+  }
+  50% {
+    transform: scale(1.25);
+    opacity: 0.3;
+  }
+  100% {
+    transform: scale(1.5);
+    opacity: 0;
+  }
+}
+
+@keyframes mdfCheckBounce {
+  0% {
+    transform: scale(0);
+    opacity: 0;
+  }
+  60% {
+    transform: scale(1.2);
+    opacity: 1;
+  }
+  100% {
+    transform: scale(1);
+  }
+}
+
+@keyframes mdfScanline {
+  0% { transform: translateY(-100%); }
+  100% { transform: translateY(1000%); }
+}
+
+/* Micro-Animation Utility Classes */
+.mdf-enter-active {
+  animation: mdfFadeInUp 0.35s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+  will-change: transform, opacity;
+}
+
+.mdf-exit-active {
+  animation: mdfFadeOutScale 0.28s cubic-bezier(0.4, 0, 0.2, 1) forwards;
+  will-change: transform, opacity;
+}
+
+.mdf-pulse-shield {
+  animation: mdfPulseGlow 2.4s infinite ease-in-out;
+}
+
+.mdf-pulse-shield-cyan {
+  animation: mdfPulseGlowCyan 2.4s infinite ease-in-out;
+}
+
+.mdf-ripple-effect {
+  animation: mdfRippleExpand 2s infinite cubic-bezier(0, 0.2, 0.8, 1);
+}
+
+.mdf-check-pop {
+  animation: mdfCheckBounce 0.4s cubic-bezier(0.34, 1.56, 0.64, 1) forwards;
+}
+
+.mdf-spin {
+  animation: mdfSpinSmooth 0.85s linear infinite;
+}
+
+.mdf-page-transition {
+  animation: mdfFadeInUp 0.28s cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+
 
 
 

@@ -330,7 +330,7 @@ function App() {
     if (typeof sessionStorage !== 'undefined') {
       sessionStorage.clear();
     }
-    window.location.href = '/user/login'
+    window.location.href = '/user/login?signed_out=true'
   }, [])
 
   return (

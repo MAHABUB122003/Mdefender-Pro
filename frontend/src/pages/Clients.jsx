@@ -50,6 +50,10 @@ export default function Clients() {
   const [pingLoading, setPingLoading] = useState(false)
   const [pingResult, setPingResult] = useState(null)
 
+  // Multi-Select Checkbox State for Bulk Operations
+  const [selectedSiteIds, setSelectedSiteIds] = useState(new Set())
+  const [bulkLoading, setBulkLoading] = useState(false)
+
   const showToast = (msg, isError = false) => {
     setToastMessage({ text: msg, isError })
     setTimeout(() => setToastMessage(null), 4000)
@@ -73,7 +77,8 @@ export default function Clients() {
   }, [])
 
   useEffect(() => {
-    fetchWebsites(!adminStore.get('tenant_websites'))
+    // Always fetch fresh websites to avoid stale sessionStorage
+    fetchWebsites(true)
   }, [fetchWebsites])
 
   const copyText = async (text, id) => {
@@ -88,12 +93,55 @@ export default function Clients() {
   const handleDelete = async (website) => {
     if (!window.confirm(`Delete protected website ${website.domain}? This permanently halts firewall monitoring.`)) return
     try {
-      await api.adminDeleteTenantWebsite(website.id)
-      showToast(`Website ${website.domain} removed.`)
-      setWebsites(prev => prev.filter(w => w.id !== website.id))
-      if (selectedSite?.id === website.id) setSelectedSite(null)
+      const targetId = website.id || website._id
+      await api.adminDeleteTenantWebsite(targetId)
+      showToast(`Website ${website.domain} permanently removed.`)
+
+      // Immediately invalidate cache and update state
+      adminStore.invalidate('tenant_websites')
+      setWebsites(prev => {
+        const remaining = prev.filter(w => (w.id || w._id) !== targetId && w.domain !== website.domain)
+        adminStore.set('tenant_websites', remaining)
+        return remaining
+      })
+      setSelectedSiteIds(prev => {
+        const next = new Set(prev)
+        next.delete(targetId)
+        return next
+      })
+      if (selectedSite?.id === targetId || selectedSite?._id === targetId) setSelectedSite(null)
     } catch (err) {
       showToast(err.message || 'Failed to delete website', true)
+    }
+  }
+
+  // Bulk Multi-Select Action Execution
+  const handleBulkAction = async (action) => {
+    const count = selectedSiteIds.size
+    if (count === 0) return
+
+    if (action === 'delete') {
+      if (!window.confirm(`Are you sure you want to permanently delete ${count} selected website${count > 1 ? 's' : ''}? Firewall enforcement will be immediately terminated across all collections.`)) {
+        return
+      }
+    }
+
+    setBulkLoading(true)
+    try {
+      const res = await api.adminBulkWebsiteAction({
+        action,
+        website_ids: Array.from(selectedSiteIds)
+      })
+      showToast(res?.message || `Successfully executed ${action} on ${count} websites.`)
+
+      // Clear cache and refresh
+      adminStore.invalidate('tenant_websites')
+      setSelectedSiteIds(new Set())
+      await fetchWebsites(false)
+    } catch (err) {
+      showToast(err.message || `Bulk ${action} failed`, true)
+    } finally {
+      setBulkLoading(false)
     }
   }
 
@@ -196,6 +244,33 @@ export default function Clients() {
     })
   }, [websites, search, statusFilter])
 
+  // Multi-Select Helpers
+  const allFilteredSelected = useMemo(() => {
+    return filtered.length > 0 && filtered.every(w => selectedSiteIds.has(w.id || w._id))
+  }, [filtered, selectedSiteIds])
+
+  const toggleSelectAll = () => {
+    if (allFilteredSelected) {
+      setSelectedSiteIds(new Set())
+    } else {
+      const allIds = new Set(filtered.map(w => w.id || w._id))
+      setSelectedSiteIds(allIds)
+    }
+  }
+
+  const toggleSelectSite = (siteId, e) => {
+    e?.stopPropagation()
+    setSelectedSiteIds(prev => {
+      const next = new Set(prev)
+      if (next.has(siteId)) {
+        next.delete(siteId)
+      } else {
+        next.add(siteId)
+      }
+      return next
+    })
+  }
+
   // Close drawer on ESC key
   useEffect(() => {
     const handleKeyDown = (e) => {
@@ -288,7 +363,10 @@ export default function Clients() {
         <div style={{ display: 'flex', gap: '10px', alignItems: 'center' }}>
           <button
             type="button"
-            onClick={() => fetchWebsites(true)}
+            onClick={() => {
+              adminStore.invalidate('tenant_websites')
+              fetchWebsites(true)
+            }}
             style={{
               padding: '9px 14px',
               borderRadius: '8px',
@@ -455,6 +533,15 @@ export default function Clients() {
           <table style={{ width: '100%', borderCollapse: 'collapse', textAlign: 'left', fontSize: '13px' }}>
             <thead>
               <tr style={{ background: '#FBFCFA', borderBottom: '1px solid #D9E1DC', color: '#60716B', fontSize: '11px', textTransform: 'uppercase', letterSpacing: '0.04em', fontWeight: '700' }}>
+                <th style={{ padding: '14px 16px', width: '38px', textAlign: 'center' }}>
+                  <input
+                    type="checkbox"
+                    checked={allFilteredSelected}
+                    onChange={toggleSelectAll}
+                    style={{ cursor: 'pointer', width: '15px', height: '15px', accentColor: '#2563EB' }}
+                    title="Select all filtered websites"
+                  />
+                </th>
                 <th style={{ padding: '14px 18px', textAlign: 'left' }}>Connected WordPress Domain</th>
                 <th style={{ padding: '14px 18px', textAlign: 'left' }}>Tenant Owner</th>
                 <th style={{ padding: '14px 18px', textAlign: 'left' }}>WAF Shield Mode</th>
@@ -468,24 +555,39 @@ export default function Clients() {
             <tbody>
               {filtered.length === 0 ? (
                 <tr>
-                  <td colSpan={8} style={{ padding: '48px', textAlign: 'center', color: '#60716B' }}>
+                  <td colSpan={9} style={{ padding: '48px', textAlign: 'center', color: '#60716B' }}>
                     {loading ? 'Querying fleet database...' : 'No matching websites found across connected fleet.'}
                   </td>
                 </tr>
               ) : (
-                filtered.map(w => (
-                  <tr
-                    key={w.id}
-                    onClick={() => { setSelectedSite(w); setPingResult(null); }}
-                    style={{
-                      borderBottom: '1px solid #F1F5F9',
-                      cursor: 'pointer',
-                      background: selectedSite?.id === w.id ? '#FAFBF9' : '#FFFFFF',
-                      transition: 'background-color 0.15s ease'
-                    }}
-                    onMouseEnter={e => { if (selectedSite?.id !== w.id) e.currentTarget.style.backgroundColor = '#F8FAFC' }}
-                    onMouseLeave={e => { if (selectedSite?.id !== w.id) e.currentTarget.style.backgroundColor = '#FFFFFF' }}
-                  >
+                filtered.map(w => {
+                  const siteId = w.id || w._id
+                  const isChecked = selectedSiteIds.has(siteId)
+                  return (
+                    <tr
+                      key={siteId}
+                      onClick={() => { setSelectedSite(w); setPingResult(null); }}
+                      style={{
+                        borderBottom: '1px solid #F1F5F9',
+                        cursor: 'pointer',
+                        background: isChecked ? '#F0FDF4' : (selectedSite?.id === siteId ? '#FAFBF9' : '#FFFFFF'),
+                        transition: 'background-color 0.15s ease'
+                      }}
+                      onMouseEnter={e => { if (!isChecked && selectedSite?.id !== siteId) e.currentTarget.style.backgroundColor = '#F8FAFC' }}
+                      onMouseLeave={e => { if (!isChecked && selectedSite?.id !== siteId) e.currentTarget.style.backgroundColor = '#FFFFFF' }}
+                    >
+                      {/* Checkbox Column */}
+                      <td
+                        style={{ padding: '14px 16px', textAlign: 'center', verticalAlign: 'middle' }}
+                        onClick={(e) => e.stopPropagation()}
+                      >
+                        <input
+                          type="checkbox"
+                          checked={isChecked}
+                          onChange={(e) => toggleSelectSite(siteId, e)}
+                          style={{ cursor: 'pointer', width: '15px', height: '15px', accentColor: '#2563EB' }}
+                        />
+                      </td>
                     {/* Domain & URL */}
                     <td style={{ padding: '14px 18px', verticalAlign: 'middle' }}>
                       <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
@@ -740,8 +842,9 @@ export default function Clients() {
                       </div>
                     </td>
                   </tr>
-                ))
-              )}
+                )
+              })
+            )}
             </tbody>
           </table>
         </div>
@@ -1053,6 +1156,151 @@ export default function Clients() {
                 </div>
               </div>
             </div>
+          </div>
+        </div>
+      )}
+      {/* FLOATING BULK ACTIONS TOOLBAR */}
+      {selectedSiteIds.size > 0 && (
+        <div style={{
+          position: 'fixed',
+          bottom: '24px',
+          left: '50%',
+          transform: 'translateX(-50%)',
+          zIndex: 900,
+          background: '#0F172A',
+          color: '#FFFFFF',
+          padding: '10px 18px',
+          borderRadius: '12px',
+          boxShadow: '0 20px 35px -5px rgba(0, 0, 0, 0.35)',
+          display: 'flex',
+          alignItems: 'center',
+          gap: '14px',
+          border: '1px solid #334155',
+          maxWidth: '92vw',
+          flexWrap: 'wrap'
+        }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+            <span style={{
+              background: '#2563EB',
+              color: '#FFFFFF',
+              borderRadius: '999px',
+              padding: '2px 8px',
+              fontSize: '11px',
+              fontWeight: '700'
+            }}>
+              {selectedSiteIds.size}
+            </span>
+            <span style={{ fontSize: '13px', fontWeight: '600' }}>
+              {selectedSiteIds.size === 1 ? 'Website selected' : 'Websites selected'}
+            </span>
+          </div>
+
+          <div style={{ height: '18px', width: '1px', background: '#334155' }} />
+
+          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+            <button
+              type="button"
+              disabled={bulkLoading}
+              onClick={() => handleBulkAction('waf_protect')}
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: '6px',
+                padding: '6px 12px',
+                background: '#059669',
+                color: '#FFFFFF',
+                border: 'none',
+                borderRadius: '7px',
+                fontSize: '12px',
+                fontWeight: '600',
+                cursor: bulkLoading ? 'not-allowed' : 'pointer'
+              }}
+            >
+              <ShieldCheck size={13} />
+              <span>Set PROTECT</span>
+            </button>
+
+            <button
+              type="button"
+              disabled={bulkLoading}
+              onClick={() => handleBulkAction('waf_monitor')}
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: '6px',
+                padding: '6px 12px',
+                background: '#1E293B',
+                color: '#F8FAFC',
+                border: '1px solid #334155',
+                borderRadius: '7px',
+                fontSize: '12px',
+                fontWeight: '600',
+                cursor: bulkLoading ? 'not-allowed' : 'pointer'
+              }}
+            >
+              <Shield size={13} />
+              <span>Set MONITOR</span>
+            </button>
+
+            <button
+              type="button"
+              disabled={bulkLoading}
+              onClick={() => handleBulkAction('waf_bypass')}
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: '6px',
+                padding: '6px 12px',
+                background: '#1E293B',
+                color: '#94A3B8',
+                border: '1px solid #334155',
+                borderRadius: '7px',
+                fontSize: '12px',
+                fontWeight: '600',
+                cursor: bulkLoading ? 'not-allowed' : 'pointer'
+              }}
+            >
+              <span>Set BYPASS</span>
+            </button>
+
+            <button
+              type="button"
+              disabled={bulkLoading}
+              onClick={() => handleBulkAction('delete')}
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: '6px',
+                padding: '6px 12px',
+                background: '#DC2626',
+                color: '#FFFFFF',
+                border: 'none',
+                borderRadius: '7px',
+                fontSize: '12px',
+                fontWeight: '600',
+                cursor: bulkLoading ? 'not-allowed' : 'pointer'
+              }}
+            >
+              <Trash2 size={13} />
+              <span>{bulkLoading ? 'Deleting...' : 'Delete Selected'}</span>
+            </button>
+
+            <button
+              type="button"
+              disabled={bulkLoading}
+              onClick={() => setSelectedSiteIds(new Set())}
+              style={{
+                padding: '6px 8px',
+                background: 'transparent',
+                color: '#94A3B8',
+                border: 'none',
+                fontSize: '12px',
+                cursor: 'pointer',
+                textDecoration: 'underline'
+              }}
+            >
+              Deselect All
+            </button>
           </div>
         </div>
       )}

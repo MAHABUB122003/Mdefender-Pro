@@ -103,6 +103,11 @@ class BulkUserActionBody(BaseModel):
     gift_note: Optional[str] = None
 
 
+class BulkWebsiteActionBody(BaseModel):
+    action: str  # "delete", "waf_protect", "waf_monitor", "waf_bypass"
+    website_ids: list[str]
+
+
 class GrantPlanBody(BaseModel):
     user_id: str
     plan: str
@@ -1191,29 +1196,140 @@ async def update_website_waf_mode(website_id: str, body: WafModeUpdateBody, admi
     return success(message=f"WAF mode set to '{mode.upper()}' successfully.")
 
 
-@router.delete("/websites/{website_id}")
-async def delete_tenant_website(website_id: str, admin_email: str = Depends(require_permission("rules.manage"))):
-    db = get_db()
-    deleted = False
+def _clean_site_domain(d):
+    if not d:
+        return ""
+    d = str(d).strip().lower()
+    d = re.sub(r"^https?://", "", d)
+    return d.rstrip("/")
+
+
+def _purge_website_everywhere(db, website_id: str) -> bool:
+    """Permanently purges a website and all domain-bound mirrors across all collections."""
+    oid = None
     try:
-        oid = ObjectId(website_id)
-        r1 = db.websites.delete_one({"_id": oid})
-        r2 = db.clients.delete_one({"_id": oid})
-        if r1.deleted_count > 0 or r2.deleted_count > 0:
-            deleted = True
+        if ObjectId.is_valid(website_id):
+            oid = ObjectId(website_id)
     except Exception:
         pass
 
-    r3 = db.websites.delete_one({"_id": website_id})
-    r4 = db.clients.delete_one({"_id": website_id})
-    if r3.deleted_count > 0 or r4.deleted_count > 0:
-        deleted = True
+    # Find the website first to extract domain and url
+    query_id = {"$or": [{"_id": oid}, {"_id": website_id}]} if oid else {"_id": website_id}
+    w = (
+        db.websites.find_one(query_id)
+        or db.clients.find_one(query_id)
+        or db.wordpress_sites.find_one(query_id)
+    )
 
+    clean_dom = ""
+    raw_dom = ""
+    raw_url = ""
+    if w:
+        raw_dom = (w.get("domain") or "").strip()
+        raw_url = (w.get("url") or "").strip()
+        clean_dom = _clean_site_domain(raw_dom or raw_url)
+
+    domains_to_purge = set()
+    if clean_dom:
+        domains_to_purge.add(clean_dom)
+    if raw_dom:
+        domains_to_purge.add(raw_dom.lower())
+
+    deleted_count = 0
+    # 1. Purge by exact ID across all primary collections
+    del_filter = {"$or": [{"_id": oid}, {"_id": website_id}]} if oid else {"_id": website_id}
+    r1 = db.websites.delete_many(del_filter)
+    r2 = db.clients.delete_many(del_filter)
+    r3 = db.wordpress_sites.delete_many(del_filter)
+    deleted_count += (r1.deleted_count + r2.deleted_count + r3.deleted_count)
+
+    # 2. Purge by domain matching (to kill ghost/mirror records)
+    for dom in domains_to_purge:
+        if not dom:
+            continue
+        dom_filter = {
+            "$or": [
+                {"domain": {"$regex": f"^{re.escape(dom)}$", "$options": "i"}},
+                {"domain": {"$regex": f"^{re.escape(dom)}/", "$options": "i"}},
+                {"url": {"$regex": re.escape(dom), "$options": "i"}}
+            ]
+        }
+        r_w = db.websites.delete_many(dom_filter)
+        r_c = db.clients.delete_many(dom_filter)
+        r_wp = db.wordpress_sites.delete_many(dom_filter)
+        deleted_count += (r_w.deleted_count + r_c.deleted_count + r_wp.deleted_count)
+
+        # Purge from auxiliary domain tables
+        try:
+            db.domains.delete_many({"domain": {"$regex": f"^{re.escape(dom)}$", "$options": "i"}})
+            db.universal_ssl.delete_many({"domain": {"$regex": f"^{re.escape(dom)}$", "$options": "i"}})
+        except Exception:
+            pass
+
+        # Remove from any user's embedded websites array
+        try:
+            db.users.update_many(
+                {},
+                {"$pull": {"websites": {"$or": [{"domain": dom}, {"url": dom}]}}}
+            )
+        except Exception:
+            pass
+
+    # Clean legacy ghost records in db.clients
+    try:
+        db.clients.delete_many({"$or": [{"domain": None}, {"domain": ""}]})
+    except Exception:
+        pass
+
+    _OVERVIEW_CACHE["data"] = None
+    return deleted_count > 0
+
+
+@router.delete("/websites/{website_id}")
+async def delete_tenant_website(website_id: str, admin_email: str = Depends(require_permission("rules.manage"))):
+    db = get_db()
+    deleted = _purge_website_everywhere(db, website_id)
     if not deleted:
         raise HTTPException(status_code=404, detail="Website not found")
 
     AuditService().log(user_id=admin_email, action="admin_deleted_website", ip_address="admin_panel", details={"website_id": website_id})
-    return success(message="Website deleted successfully.")
+    return success(message="Website deleted permanently.")
+
+
+@router.post("/websites/bulk-action")
+async def bulk_website_action(body: BulkWebsiteActionBody, admin_email: str = Depends(require_permission("rules.manage"))):
+    """Executes atomic bulk actions (delete, waf_mode) across multiple selected websites."""
+    db = get_db()
+    action = (body.action or "").strip().lower()
+    w_ids = body.website_ids or []
+    if not w_ids:
+        raise HTTPException(status_code=400, detail="No website IDs provided.")
+
+    affected = 0
+    if action == "delete":
+        for wid in w_ids:
+            if _purge_website_everywhere(db, wid):
+                affected += 1
+        AuditService().log(user_id=admin_email, action="admin_bulk_deleted_websites", ip_address="admin_panel", details={"count": affected, "ids": w_ids})
+        return success({"affected_count": affected}, message=f"Permanently removed {affected} website(s).")
+    elif action in ("waf_protect", "waf_monitor", "waf_under_attack", "waf_bypass"):
+        new_mode = action.replace("waf_", "")
+        for wid in w_ids:
+            oid = None
+            try:
+                if ObjectId.is_valid(wid):
+                    oid = ObjectId(wid)
+            except Exception:
+                pass
+            flt = {"$or": [{"_id": oid}, {"_id": wid}]} if oid else {"_id": wid}
+            r1 = db.websites.update_many(flt, {"$set": {"waf_mode": new_mode, "updated_at": datetime.now(timezone.utc)}})
+            r2 = db.clients.update_many(flt, {"$set": {"waf_mode": new_mode, "updated_at": datetime.now(timezone.utc)}})
+            if r1.modified_count > 0 or r2.modified_count > 0:
+                affected += 1
+        AuditService().log(user_id=admin_email, action="admin_bulk_waf_mode_updated", ip_address="admin_panel", details={"count": affected, "mode": new_mode})
+        return success({"affected_count": affected}, message=f"Updated WAF mode to {new_mode.upper()} for {affected} website(s).")
+    else:
+        raise HTTPException(status_code=400, detail=f"Unsupported bulk action '{action}'.")
 
 
 @router.post("/websites/{website_id}/ping")

@@ -6,6 +6,8 @@ import {
   Eye,
   EyeOff,
   AlertCircle,
+  RotateCw,
+  CheckCircle2,
 } from 'lucide-react';
 import api from '../api/api';
 import AuthSplitLayout from '../components/AuthSplitLayout';
@@ -26,6 +28,7 @@ export default function Register() {
   const [agreeTerms, setAgreeTerms] = useState(false);
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(false);
+  const [registerSuccess, setRegisterSuccess] = useState(false);
 
   // Real-time mismatch detection
   const isMismatch = confirmPassword.length > 0 && password !== confirmPassword;
@@ -85,6 +88,7 @@ export default function Register() {
       });
 
       if (data.status === 'success' || data.success) {
+        setRegisterSuccess(true);
         // Transition to OTP verification screen - strictly require user to check inbox
         const verifyQuery = new URLSearchParams({
           email: email.trim().toLowerCase(),
@@ -92,6 +96,7 @@ export default function Register() {
           ...(planParam ? { plan: planParam, cycle: cycleParam } : {}),
         }).toString();
 
+        await new Promise(r => setTimeout(r, 600));
         navigate(`/verify-email?${verifyQuery}`);
       } else {
         setError(data.message || data.detail || 'Registration failed. Please try again.');
@@ -499,13 +504,13 @@ export default function Register() {
         {/* Primary CTA Button: height 45px, background #0B2522, text 12px weight 700 */}
         <button
           type="submit"
-          disabled={loading || isMismatch}
+          disabled={loading || isMismatch || registerSuccess}
           className="auth-primary-btn"
           style={{
             width: '100%',
             height: '45px',
             borderRadius: '8px',
-            background: '#0B2522',
+            background: registerSuccess ? '#10B981' : '#0B2522',
             color: '#FFFFFF',
             border: 'none',
             fontSize: '12px',
@@ -514,15 +519,29 @@ export default function Register() {
             alignItems: 'center',
             justifyContent: 'center',
             gap: '8px',
-            cursor: loading || isMismatch ? 'not-allowed' : 'pointer',
+            cursor: loading || isMismatch || registerSuccess ? 'not-allowed' : 'pointer',
             boxShadow: '0 8px 16px rgba(11, 37, 34, 0.14)',
-            transition: 'all 0.18s ease',
+            transition: 'all 0.25s cubic-bezier(0.16, 1, 0.3, 1)',
             marginTop: '2px',
-            opacity: loading || isMismatch ? 0.75 : 1,
+            opacity: loading || isMismatch ? 0.8 : 1,
           }}
         >
-          <span>{loading ? 'Creating workspace...' : 'Create account'}</span>
-          {!loading && <ArrowRight size={15} strokeWidth={2.4} />}
+          {loading ? (
+            <>
+              <RotateCw size={14} className="mdf-spin" />
+              <span>Creating Workspace Account...</span>
+            </>
+          ) : registerSuccess ? (
+            <>
+              <CheckCircle2 size={16} />
+              <span>Account Provisioned! Continuing...</span>
+            </>
+          ) : (
+            <>
+              <span>Create account</span>
+              <ArrowRight size={15} strokeWidth={2.4} />
+            </>
+          )}
         </button>
 
         {/* Divider: margin 26px 0 18px */}

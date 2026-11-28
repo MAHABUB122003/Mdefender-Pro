@@ -7,6 +7,8 @@ import {
   Mail,
   AlertCircle,
   CheckCircle2,
+  RotateCw,
+  Sparkles,
 } from 'lucide-react';
 import api from '../../api/api';
 import AuthSplitLayout from '../../components/AuthSplitLayout';
@@ -85,6 +87,11 @@ export default function VerifyEmail() {
 
     if (index < 5 && cleaned) {
       inputRefs.current[index + 1]?.focus();
+    } else if (index === 5 && cleaned) {
+      const code = newDigits.join('');
+      if (code.length === 6) {
+        setTimeout(() => handleOtpSubmit(null, code), 50);
+      }
     }
   };
 
@@ -110,11 +117,14 @@ export default function VerifyEmail() {
 
     const nextIndex = Math.min(raw.length, 5);
     inputRefs.current[nextIndex]?.focus();
+    if (raw.length === 6) {
+      setTimeout(() => handleOtpSubmit(null, raw), 50);
+    }
   };
 
-  const handleOtpSubmit = async (e) => {
+  const handleOtpSubmit = async (e, directCode) => {
     if (e) e.preventDefault();
-    const fullCode = digits.join('');
+    const fullCode = directCode || digits.join('');
     if (fullCode.length < 6) {
       setStatus('error');
       setMessage('Please enter all 6 digits of your verification code.');
@@ -233,24 +243,27 @@ export default function VerifyEmail() {
 
       {/* Success State Screen */}
       {status === 'success' ? (
-        <div>
+        <div className="mdf-enter-active">
           <div
             style={{
               display: 'flex',
               alignItems: 'center',
               gap: '10px',
-              padding: '10px 12px',
-              borderRadius: '8px',
+              padding: '14px 16px',
+              borderRadius: '10px',
               background: '#E8F3EC',
               border: '1px solid #CFE2D4',
               color: '#28745D',
-              fontSize: '12px',
-              fontWeight: 500,
+              fontSize: '12.5px',
+              fontWeight: 600,
               marginBottom: '20px',
               lineHeight: 1.5,
+              boxShadow: '0 2px 8px rgba(40, 116, 93, 0.08)',
             }}
           >
-            <CheckCircle2 size={16} style={{ color: '#28745D', flexShrink: 0 }} />
+            <div className="mdf-check-pop" style={{ color: '#10B981', flexShrink: 0 }}>
+              <CheckCircle2 size={18} />
+            </div>
             <span>{message || 'Email verified successfully! Your account is active.'}</span>
           </div>
 
@@ -430,8 +443,17 @@ export default function VerifyEmail() {
                 opacity: loading || digits.join('').length < 6 ? 0.75 : 1,
               }}
             >
-              <span>{loading ? 'Verifying...' : 'Verify email'}</span>
-              {!loading && <ArrowRight size={15} strokeWidth={2.4} />}
+              {loading ? (
+                <>
+                  <RotateCw size={14} className="mdf-spin" />
+                  <span>Verifying Code...</span>
+                </>
+              ) : (
+                <>
+                  <span>Verify email</span>
+                  <ArrowRight size={15} strokeWidth={2.4} />
+                </>
+              )}
             </button>
           </form>
 
