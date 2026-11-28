@@ -229,14 +229,14 @@ def verify_api_key(db, api_key, domain=None, site_url=None):
     """
     if not api_key or not isinstance(api_key, str):
         return None
-    api_key = api_key.strip()
+    api_key = api_key.strip().strip('"').strip("'")
     if len(api_key) < 16:
         return None
 
     key_hash = hashlib.sha256(api_key.encode()).hexdigest()
 
     # 1. PRIORITY 1: Master Account Connect Key (from db.users)
-    user = db.users.find_one({"api_key": api_key})
+    user = db.users.find_one({"$or": [{"api_key": api_key}, {"connect_api_key": api_key}]})
     if user:
         user_id_str = str(user["_id"])
         host, canonical, norm_url = normalize_target_identity(domain or "localhost", site_url)
@@ -246,49 +246,92 @@ def verify_api_key(db, api_key, domain=None, site_url=None):
 
         if not website and domain:
             try:
-                import uuid
-                from src.services.license_slot_service import LicenseSlotService
-                site_id = f"site_{uuid.uuid4().hex[:12]}"
-                now = datetime.now()
-                site_api_key = provision_isolated_site_key(db, user_id_str, site_id)
-                u_license = LicenseSlotService(db).resolve_user_license_state(user)
-                is_u_paid = bool(u_license.get("is_paid"))
-                sub_status = "pro" if is_u_paid else "trial_active"
-                website = {
-                    "_id": site_id,
-                    "id": site_id,
-                    "user_id": user_id_str,
-                    "name": canonical or host or "WordPress Site",
-                    "url": norm_url,
-                    "domain": canonical or host or "localhost",
-                    "api_key": site_api_key,
-                    "platform": "wordpress",
-                    "status": "active",
-                    "is_licensed": is_u_paid,
-                    "license_status": sub_status,
-                    "is_protected": True,
-                    "protection_enabled": True,
-                    "waf_mode": "protect",
-                    "malware_scanner": True,
-                    "threat_level": "LOW",
-                    "verified": True,
-                    "subscription_status": sub_status,
-                    "trial_starts_at": now,
-                    "trial_ends_at": now + timedelta(days=int(PlanService(db).get_dynamic_pricing_config().get("trial_days") or 14)),
-                    "connected_at": now,
-                    "last_activity": now,
-                    "created_at": now,
-                    "updated_at": now,
-                }
-                try:
-                    db.websites.insert_one(website)
-                except Exception:
-                    # Only resolve within the SAME user's exact namespace (never hijack another user's domain!)
-                    website = find_user_website_exact(db, user_id_str, domain, site_url)
-                    if not website:
-                        return None
-            except Exception:
-                return None
+                # First check if this domain was already created or registered in db.websites
+                existing_site = db.websites.find_one({
+                    "$or": [
+                        {"domain": canonical},
+                        {"domain": host},
+                        {"domain": {"$regex": f"^{re.escape(canonical)}$", "$options": "i"}},
+                        {"url": {"$regex": f"^{re.escape(norm_url)}$", "$options": "i"}}
+                    ]
+                })
+
+                if existing_site:
+                    # The user possesses admin access to the WP site and has supplied their valid user API key.
+                    # Reassign/claim the site to this authenticated user.
+                    from src.services.license_slot_service import LicenseSlotService
+                    u_license = LicenseSlotService(db).resolve_user_license_state(user)
+                    is_u_paid = bool(u_license.get("is_paid"))
+                    sub_status = "pro" if is_u_paid else "trial_active"
+                    site_api_key = existing_site.get("api_key") or provision_isolated_site_key(db, user_id_str, str(existing_site["_id"]))
+                    db.websites.update_one(
+                        {"_id": existing_site["_id"]},
+                        {"$set": {
+                            "user_id": user_id_str,
+                            "api_key": site_api_key,
+                            "verified": True,
+                            "status": "active",
+                            "protection_enabled": True,
+                            "is_licensed": is_u_paid,
+                            "license_status": sub_status,
+                            "subscription_status": sub_status,
+                            "updated_at": datetime.now()
+                        }}
+                    )
+                    website = db.websites.find_one({"_id": existing_site["_id"]})
+                else:
+                    import uuid
+                    from src.services.license_slot_service import LicenseSlotService
+                    from src.services.plan_service import PlanService
+                    site_id = f"site_{uuid.uuid4().hex[:12]}"
+                    now = datetime.now()
+                    site_api_key = provision_isolated_site_key(db, user_id_str, site_id)
+                    u_license = LicenseSlotService(db).resolve_user_license_state(user)
+                    is_u_paid = bool(u_license.get("is_paid"))
+                    sub_status = "pro" if is_u_paid else "trial_active"
+                    dyn_trial = 14
+                    try:
+                        dyn_trial = int(PlanService(db).get_dynamic_pricing_config().get("trial_days") or 14)
+                    except Exception:
+                        dyn_trial = 14
+                    website = {
+                        "_id": site_id,
+                        "id": site_id,
+                        "user_id": user_id_str,
+                        "name": canonical or host or "WordPress Site",
+                        "url": norm_url,
+                        "domain": canonical or host or "localhost",
+                        "api_key": site_api_key,
+                        "platform": "wordpress",
+                        "status": "active",
+                        "is_licensed": is_u_paid,
+                        "license_status": sub_status,
+                        "is_protected": True,
+                        "protection_enabled": True,
+                        "waf_mode": "protect",
+                        "malware_scanner": True,
+                        "threat_level": "LOW",
+                        "verified": True,
+                        "subscription_status": sub_status,
+                        "trial_starts_at": now,
+                        "trial_ends_at": now + timedelta(days=dyn_trial),
+                        "connected_at": now,
+                        "last_activity": now,
+                        "created_at": now,
+                        "updated_at": now,
+                    }
+                    try:
+                        db.websites.insert_one(website)
+                    except Exception:
+                        website = find_user_website_exact(db, user_id_str, domain, site_url)
+                        if not website:
+                            return None
+            except Exception as ex:
+                import logging
+                logging.getLogger("waf").warning(f"[verify_api_key] Auto-provision failed for user {user_id_str}: {ex}")
+                website = find_user_website_exact(db, user_id_str, domain, site_url)
+                if not website:
+                    return None
 
         if not website:
             return None
