@@ -19,7 +19,8 @@ import {
   Shield,
   Clock,
   Sparkles,
-  Info
+  Info,
+  Globe
 } from 'lucide-react'
 import BulkHeader, { EmptyFleetState } from './BulkHeader'
 import useBulkFleet from './useBulkFleet'
@@ -28,17 +29,68 @@ import api from '../../api/api'
 export default function BulkPostHack() {
   const { wpWebsites, hasWebsites, selectedSiteId, activeWebsite, fetchFleet } = useBulkFleet()
 
-  const isAllTarget = !selectedSiteId || selectedSiteId === 'all'
-  const activeTargetSite = useMemo(() => {
-    if (isAllTarget) return activeWebsite || wpWebsites[0] || {}
-    return wpWebsites.find(w => (w.id || w._id) === selectedSiteId) || activeWebsite || wpWebsites[0] || {}
-  }, [selectedSiteId, isAllTarget, activeWebsite, wpWebsites])
+  // Selected site with local override & persistence
+  const [chosenSiteId, setChosenSiteId] = useState(() => {
+    if (typeof localStorage !== 'undefined') {
+      return localStorage.getItem('mdf_bulk_posthack_chosen_site') || localStorage.getItem('mdf_bulk_selected_site') || null
+    }
+    return null
+  })
 
-  const targetSiteId = isAllTarget ? (wpWebsites[0]?.id || wpWebsites[0]?._id || '') : (activeTargetSite.id || activeTargetSite._id || '')
+  // Sync if global site changed in UserHeader
+  useEffect(() => {
+    const handleDomainChange = () => {
+      const glob = localStorage.getItem('mdf_bulk_selected_site')
+      if (glob && glob !== 'all') {
+        setChosenSiteId(glob)
+      }
+    }
+    window.addEventListener('mdf_bulk_domain_changed', handleDomainChange)
+    return () => window.removeEventListener('mdf_bulk_domain_changed', handleDomainChange)
+  }, [])
+
+  const handleSelectSite = (newId) => {
+    setChosenSiteId(newId)
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem('mdf_bulk_posthack_chosen_site', newId)
+    }
+  }
+
+  // Active target site resolution with local XAMPP priority fallback
+  const activeTargetSite = useMemo(() => {
+    if (chosenSiteId && chosenSiteId !== 'all') {
+      const match = wpWebsites.find(s => String(s.id || s._id) === String(chosenSiteId))
+      if (match) return match
+    }
+    if (selectedSiteId && selectedSiteId !== 'all') {
+      const match = wpWebsites.find(s => String(s.id || s._id) === String(selectedSiteId))
+      if (match) return match
+    }
+    // Prefer reachable local XAMPP site if present
+    const localSite = wpWebsites.find(s => {
+      const d = (s.domain || s.url || '').toLowerCase()
+      return d.includes('localhost') || d.includes('mahabub')
+    })
+    return localSite || activeWebsite || wpWebsites[0] || {}
+  }, [chosenSiteId, selectedSiteId, activeWebsite, wpWebsites])
+
+  const isAllTarget = (!chosenSiteId || chosenSiteId === 'all') && (!selectedSiteId || selectedSiteId === 'all')
+  const targetSiteId = activeTargetSite.id || activeTargetSite._id || ''
 
   // State
   const [loadingStatus, setLoadingStatus] = useState(false)
-  const [statusData, setStatusData] = useState(null)
+  const [statusData, setStatusData] = useState(() => {
+    if (typeof localStorage !== 'undefined') {
+      const initialId = localStorage.getItem('mdf_bulk_posthack_chosen_site') || localStorage.getItem('mdf_bulk_selected_site')
+      if (initialId && initialId !== 'all') {
+        try {
+          const cached = localStorage.getItem('mdf_posthack_status_' + initialId)
+          if (cached) return JSON.parse(cached)
+        } catch {}
+      }
+    }
+    return null
+  })
   const [actionInProgress, setActionInProgress] = useState(null)
   const [toastMsg, setToastMsg] = useState(null)
   const [confirmModal, setConfirmModal] = useState(null) // { action, title, description, dangerLevel, payload }
@@ -51,75 +103,51 @@ export default function BulkPostHack() {
 
   // Fetch status of the target website(s)
   const loadStatus = useCallback(async () => {
-    const targets = (isAllTarget || !selectedSiteId || selectedSiteId === 'all')
-      ? (wpWebsites.length > 0 ? wpWebsites : [activeTargetSite])
-      : [activeTargetSite]
-    const validTargets = targets.filter(t => t && (t.id || t._id))
+    const singleId = targetSiteId
+    if (!singleId && !isAllTarget) return
 
-    if (validTargets.length === 0) return
+    // Read cache first for 0ms response
+    if (singleId) {
+      try {
+        const cached = localStorage.getItem('mdf_posthack_status_' + singleId)
+        if (cached) setStatusData(JSON.parse(cached))
+      } catch {}
+    }
+
     setLoadingStatus(true)
 
     try {
-      if (validTargets.length > 1) {
-        const results = await Promise.allSettled(
-          validTargets.map(site => api.getPostHackStatus(site.id || site._id))
-        )
-
-        let totalSessions = 0
-        let allAdmins = []
-        let anyLockdown = false
-        let latestSalts = ''
-        let hasSuccess = false
-
-        results.forEach((res, idx) => {
-          if (res.status === 'fulfilled') {
-            const d = res.value?.data?.status || res.value?.status || res.value?.data || {}
-            if (d.success !== false && d.reachable !== false) hasSuccess = true
-            totalSessions += Number(d.active_sessions_count || 0)
-            if (d.lockdown_active) anyLockdown = true
-            if (d.salts_last_regenerated && d.salts_last_regenerated !== 'Not available' && (!latestSalts || d.salts_last_regenerated > latestSalts)) {
-              latestSalts = d.salts_last_regenerated
-            }
-            if (Array.isArray(d.admins)) {
-              d.admins.forEach(adm => {
-                allAdmins.push({
-                  ...adm,
-                  site_domain: validTargets[idx]?.domain || validTargets[idx]?.url || 'Fleet Site'
-                })
-              })
-            }
-          }
-        })
-
-        setStatusData({
-          success: hasSuccess,
-          reachable: hasSuccess,
-          lockdown_active: anyLockdown,
-          salts_last_regenerated: latestSalts || (hasSuccess ? 'Current / Protected' : 'Not available'),
-          active_sessions_count: totalSessions,
-          total_admins: allAdmins.length,
-          admins: allAdmins
-        })
-      } else {
-        const singleId = validTargets[0]?.id || validTargets[0]?._id
+      if (isAllTarget && wpWebsites.length > 1) {
+        const res = await api.getPostHackStatus('all')
+        const data = res?.data?.status || res?.status || res?.data || {}
+        setStatusData(data)
+      } else if (singleId) {
         const res = await api.getPostHackStatus(singleId)
         const data = res?.data?.status || res?.status || res?.data || {}
         setStatusData(data)
+        if (data && data.success && data.reachable !== false) {
+          try {
+            localStorage.setItem('mdf_posthack_status_' + singleId, JSON.stringify(data))
+          } catch {}
+        }
       }
     } catch (err) {
       console.error('Failed to load post-hack status:', err)
       setStatusData({
         success: false,
+        reachable: false,
+        offline: true,
         lockdown_active: false,
-        salts_last_regenerated: 'Unknown',
+        salts_last_regenerated: 'Offline',
         active_sessions_count: 0,
         total_admins: 0,
-        admins: []
+        admins: [],
+        message: err?.message || 'Failed to connect to WordPress site'
       })
     } finally {
       setLoadingStatus(false)
     }
-  }, [isAllTarget, selectedSiteId, wpWebsites, activeTargetSite])
+  }, [targetSiteId, isAllTarget, wpWebsites])
 
   useEffect(() => {
     loadStatus()
@@ -404,6 +432,134 @@ export default function BulkPostHack() {
 
       <div style={{ maxWidth: '1440px', margin: '0 auto', padding: '0 32px' }}>
         
+        {/* TARGET WEBSITE SELECTION BAR */}
+        <div style={{
+          background: '#FFFFFF',
+          border: '1px solid #E2E8F0',
+          borderRadius: '10px',
+          padding: '10px 16px',
+          marginBottom: '12px',
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'space-between',
+          flexWrap: 'wrap',
+          gap: '12px',
+          boxShadow: '0 1px 3px rgba(15,23,42,0.02)'
+        }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+              <Globe size={15} color="#0D9488" />
+              <span style={{ fontSize: '12px', fontWeight: 700, color: '#64748B' }}>Target Website:</span>
+            </div>
+            <select
+              value={activeTargetSite ? (activeTargetSite.id || activeTargetSite._id) : ''}
+              onChange={(e) => handleSelectSite(e.target.value)}
+              style={{
+                padding: '6px 14px',
+                borderRadius: '7px',
+                border: '1px solid #CBD5E1',
+                background: '#F8FAFC',
+                fontSize: '12.5px',
+                fontWeight: 700,
+                color: '#0F172A',
+                cursor: 'pointer',
+                outline: 'none',
+                minWidth: '220px'
+              }}
+            >
+              {wpWebsites.map(site => (
+                <option key={site.id || site._id} value={site.id || site._id}>
+                  {site.domain || site.name || site.url} {site.domain?.includes('localhost') ? '(Live XAMPP)' : ''}
+                </option>
+              ))}
+            </select>
+            {activeTargetSite && (
+              <span style={{
+                fontSize: '11px',
+                fontWeight: 700,
+                padding: '3px 8px',
+                borderRadius: '12px',
+                background: statusData?.reachable === false ? '#FEF2F2' : '#ECFDF5',
+                color: statusData?.reachable === false ? '#DC2626' : '#059669',
+                border: `1px solid ${statusData?.reachable === false ? '#FECACA' : '#A7F3D0'}`
+              }}>
+                {statusData?.reachable === false ? 'Offline / Unreachable' : (statusData ? 'Online & Protected' : 'Checking status...')}
+              </span>
+            )}
+          </div>
+
+          <button
+            type="button"
+            onClick={loadStatus}
+            disabled={loadingStatus}
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              gap: '6px',
+              background: '#F8FAFC',
+              border: '1px solid #CBD5E1',
+              borderRadius: '7px',
+              padding: '6px 14px',
+              fontSize: '12px',
+              fontWeight: 700,
+              color: '#0D9488',
+              cursor: loadingStatus ? 'not-allowed' : 'pointer',
+              transition: 'all 0.15s ease'
+            }}
+          >
+            <RefreshCw size={13} style={{ animation: loadingStatus ? 'spin 1s linear infinite' : 'none' }} />
+            <span>{loadingStatus ? 'Checking Incident Posture...' : 'Refresh Status'}</span>
+          </button>
+        </div>
+
+        {/* AMBER OFFLINE WARNING BANNER */}
+        {statusData?.reachable === false && !loadingStatus && (
+          <div style={{
+            background: '#FFFBEB',
+            border: '1px solid #FCD34D',
+            borderRadius: '8px',
+            padding: '10px 14px',
+            marginBottom: '14px',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            flexWrap: 'wrap',
+            gap: '10px'
+          }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
+              <AlertTriangle size={18} color="#D97706" style={{ flexShrink: 0 }} />
+              <div>
+                <div style={{ fontSize: '12.5px', fontWeight: 700, color: '#92400E' }}>
+                  {statusData.message || `WordPress site '${activeTargetSite?.domain || 'site'}' is currently offline or unreachable.`}
+                </div>
+                <div style={{ fontSize: '11px', color: '#B45309', marginTop: '2px' }}>
+                  You can switch to another connected site (e.g. localhost/mahabub) using the target selector above.
+                </div>
+              </div>
+            </div>
+            <button
+              onClick={loadStatus}
+              disabled={loadingStatus}
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                gap: '6px',
+                fontSize: '11.5px',
+                fontWeight: 700,
+                padding: '5px 12px',
+                background: '#FEF3C7',
+                color: '#92400E',
+                border: '1px solid #FDE68A',
+                borderRadius: '6px',
+                cursor: loadingStatus ? 'not-allowed' : 'pointer'
+              }}
+            >
+              <RefreshCw size={12} style={{ animation: loadingStatus ? 'spin 1s linear infinite' : 'none' }} />
+              <span>Retry Connection</span>
+            </button>
+          </div>
+        )}
+
         {/* Posture Status Strip */}
         <div
           style={{
@@ -990,7 +1146,11 @@ export default function BulkPostHack() {
                 ) : (
                   <tr>
                     <td colSpan={isAllTarget ? 6 : 5} style={{ padding: '36px 28px', textAlign: 'center', color: '#64748B' }}>
-                      {loadingStatus ? 'Loading administrator security audit...' : 'No administrator accounts discovered.'}
+                      {loadingStatus
+                        ? 'Loading administrator security audit...'
+                        : (statusData?.reachable === false
+                            ? `WordPress site '${activeTargetSite?.domain || 'site'}' is currently offline. Switch target above to inspect an active site.`
+                            : 'No administrator accounts discovered.')}
                     </td>
                   </tr>
                 )}

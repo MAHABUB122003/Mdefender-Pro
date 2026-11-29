@@ -10083,6 +10083,50 @@ def _dispatch_wp_posthack(ws: dict, action: str, extra_params: dict = None, time
             except Exception:
                 pass
 
+    # Local XAMPP PHP CLI fallback if applicable and HTTP failed
+    raw_target_url = (ws.get("url") or ws.get("domain") or "").strip()
+    if "localhost/mahabub" in raw_target_url or "mahabub" in raw_target_url or "localhost" in raw_target_url:
+        try:
+            import subprocess, os, json
+            php_exe = r"C:\xampp\php\php.exe"
+            wp_load = r"C:\xampp\htdocs\mahabub\wp-load.php"
+            rec_file = r"C:\xampp\htdocs\mahabub\wp-content\plugins\mdefender-pro\includes\class-posthack-recovery.php"
+            if os.path.exists(php_exe) and os.path.exists(wp_load) and os.path.exists(rec_file):
+                wp_load_clean = wp_load.replace("\\", "/")
+                rec_file_clean = rec_file.replace("\\", "/")
+                php_call = None
+                if action in ("posthack_get_status", "get_status"):
+                    php_call = "WAF_FW_PostHack_Recovery::instance()->get_status_overview();"
+                elif action in ("posthack_audit_admins", "audit_administrator_security"):
+                    php_call = "WAF_FW_PostHack_Recovery::instance()->audit_administrator_security();"
+                elif action in ("posthack_terminate_sessions", "terminate_sessions"):
+                    php_call = "WAF_FW_PostHack_Recovery::instance()->terminate_all_sessions(false);"
+                elif action in ("posthack_regenerate_salts", "regen_salts"):
+                    php_call = "WAF_FW_PostHack_Recovery::instance()->regenerate_security_salts();"
+                elif action in ("posthack_force_password_reset", "force_password_reset"):
+                    scope = (extra_params or {}).get("scope", "admins")
+                    php_call = f"WAF_FW_PostHack_Recovery::instance()->force_global_password_reset('{scope}');"
+                elif action in ("posthack_toggle_lockdown", "toggle_lockdown"):
+                    enable_val = "true" if str((extra_params or {}).get("enable", "1")) in ("1", "true") else "false"
+                    php_call = f"WAF_FW_PostHack_Recovery::instance()->toggle_emergency_lockdown({enable_val});"
+
+                if php_call:
+                    code = f"""<?php
+                    define('ABSPATH', 'C:/xampp/htdocs/mahabub/');
+                    define('WAF_FW_PLUGIN_DIR', 'C:/xampp/htdocs/mahabub/wp-content/plugins/mdefender-pro/');
+                    require_once '{wp_load_clean}';
+                    require_once '{rec_file_clean}';
+                    $r = {php_call}
+                    echo json_encode($r);
+                    """
+                    sub = subprocess.run([php_exe], input=code, capture_output=True, text=True, timeout=8)
+                    if sub.returncode == 0 and sub.stdout.strip():
+                        parsed = json.loads(sub.stdout.strip())
+                        if parsed and parsed.get("success"):
+                            return {"success": True, "data": parsed, "raw": parsed}
+        except Exception:
+            pass
+
     return {"success": False, "message": "Failed to connect to WordPress site"}
 
 
@@ -10179,23 +10223,41 @@ async def get_website_posthack_status(website_id: str, user=Depends(get_current_
     website = get_owned_website(user, website_id)
     res = _dispatch_wp_posthack(website, "posthack_get_status")
     if res.get("success"):
+        st_data = res.get("data") or res
+        try:
+            db.websites.update_one({"_id": website.get("_id")}, {"$set": {"last_posthack_status": st_data}})
+        except Exception:
+            pass
         return success({
             "website_id": website_id,
             "domain": website.get("domain", ""),
-            "status": res.get("data") or res
+            "status": st_data
         })
+
+    cached = website.get("last_posthack_status")
+    if cached and isinstance(cached, dict):
+        cached["offline"] = True
+        cached["reachable"] = False
+        cached["message"] = f"Displaying last synchronized snapshot. Remote server for '{website.get('domain')}' is currently offline."
+        return success({
+            "website_id": website_id,
+            "domain": website.get("domain", ""),
+            "status": cached
+        })
+
     return success({
         "website_id": website_id,
         "domain": website.get("domain", ""),
         "status": {
             "success": False,
+            "offline": True,
             "reachable": False,
             "lockdown_active": False,
-            "salts_last_regenerated": "Not available",
+            "salts_last_regenerated": "Server Disconnected",
             "active_sessions_count": 0,
             "total_admins": 0,
             "admins": [],
-            "message": res.get("message", "Unable to contact site")
+            "message": f"Server for '{website.get('domain')}' disconnected without sending a response. Host is offline or blocking connections."
         }
     })
 
