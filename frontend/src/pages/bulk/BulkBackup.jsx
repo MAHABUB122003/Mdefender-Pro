@@ -35,13 +35,29 @@ export default function BulkBackup() {
   const { wpWebsites, hasWebsites, selectedSiteId, activeWebsite, fetchFleet } = useBulkFleet()
   const { activeJob, isJobRunning, startBackup, startFleetBackup, startRestore } = useBackupRestore()
 
+  // Initial cache hydration from localStorage for 0ms instant display
+  const getInitialBackupCache = () => {
+    try {
+      const site = typeof localStorage !== 'undefined'
+        ? (localStorage.getItem('mdf_bulk_selected_site') || localStorage.getItem('mdefender_selected_site') || 'all')
+        : 'all'
+      const raw = localStorage.getItem(`mdf_backups_${site}`)
+      if (raw) return JSON.parse(raw)
+    } catch {}
+    return null
+  }
+
+  const initialCached = getInitialBackupCache()
+
   const [activeTab, setActiveTab] = useState('backups') // 'backups' | 'create' | 'schedule' | 'upload'
+  const [hasLoaded, setHasLoaded] = useState(() => !!initialCached)
   const [loading, setLoading] = useState(false)
-  const [backups, setBackups] = useState([])
-  const [totalSize, setTotalSize] = useState('0 MB')
-  const [totalBytes, setTotalBytes] = useState(0)
-  const [latestBackup, setLatestBackup] = useState(null)
-  const [schedule, setSchedule] = useState({
+  const [isRefreshing, setIsRefreshing] = useState(false)
+  const [backups, setBackups] = useState(() => initialCached?.backups || [])
+  const [totalSize, setTotalSize] = useState(() => initialCached?.total_size || '0 MB')
+  const [totalBytes, setTotalBytes] = useState(() => initialCached?.total_bytes || 0)
+  const [latestBackup, setLatestBackup] = useState(() => (initialCached?.backups && initialCached.backups[0]) || null)
+  const [schedule, setSchedule] = useState(() => initialCached?.schedule || {
     enabled: false,
     frequency: 'daily',
     type: 'full',
@@ -98,10 +114,16 @@ export default function BulkBackup() {
     }
   }, [selectedSiteId, activeTargetSite])
 
-  // Load backups from backend
-  const loadBackups = async () => {
+  // Load backups from backend (silent by default if cached)
+  const loadBackups = async (manual = false) => {
     if (!hasWebsites) return
-    setLoading(true)
+    if (manual) {
+      setIsRefreshing(true)
+    }
+    // Only show full blocking loader if we have NEVER loaded anything yet and list is empty
+    if (!hasLoaded && backups.length === 0) {
+      setLoading(true)
+    }
     try {
       if (selectedSiteId === 'all') {
         const res = await api.getFleetBackups()
@@ -126,6 +148,15 @@ export default function BulkBackup() {
           setTotalSize(res.data.total_size || '0 MB')
           setTotalBytes(res.data.total_bytes || 0)
           setLatestBackup(uniqueBackups[0] || null)
+          setHasLoaded(true)
+
+          try {
+            localStorage.setItem('mdf_backups_all', JSON.stringify({
+              backups: uniqueBackups,
+              total_size: res.data.total_size || '0 MB',
+              total_bytes: res.data.total_bytes || 0
+            }))
+          } catch {}
         }
       } else {
         const siteId = activeTargetSite.id || activeTargetSite._id
@@ -139,6 +170,7 @@ export default function BulkBackup() {
             setTotalSize(res.data.total_size || '0 MB')
             setTotalBytes(res.data.total_bytes || 0)
             setLatestBackup(cleaned[0] || null)
+            setHasLoaded(true)
             if (res.data.schedule) {
               setSchedule(res.data.schedule)
               setSchedEnabled(!!res.data.schedule.enabled)
@@ -146,6 +178,14 @@ export default function BulkBackup() {
               setSchedType(res.data.schedule.type || 'full')
               setSchedRetention(res.data.schedule.retention || 5)
             }
+            try {
+              localStorage.setItem(`mdf_backups_${siteId}`, JSON.stringify({
+                backups: cleaned,
+                total_size: res.data.total_size || '0 MB',
+                total_bytes: res.data.total_bytes || 0,
+                schedule: res.data.schedule
+              }))
+            } catch {}
           }
         }
       }
@@ -153,11 +193,26 @@ export default function BulkBackup() {
       console.warn('[BulkBackup] Failed to load backups:', err)
     } finally {
       setLoading(false)
+      setIsRefreshing(false)
     }
   }
 
   useEffect(() => {
-    loadBackups()
+    // Restore from cache for active site immediately
+    try {
+      const siteKey = selectedSiteId || 'all'
+      const raw = localStorage.getItem(`mdf_backups_${siteKey}`)
+      if (raw) {
+        const cached = JSON.parse(raw)
+        setBackups(cached.backups || [])
+        setTotalSize(cached.total_size || '0 MB')
+        setTotalBytes(cached.total_bytes || 0)
+        setLatestBackup((cached.backups && cached.backups[0]) || null)
+        if (cached.schedule) setSchedule(cached.schedule)
+        setHasLoaded(true)
+      }
+    } catch {}
+    loadBackups(false)
   }, [selectedSiteId, hasWebsites])
 
   // Auto-refresh backups whenever a background backup or restore finishes
@@ -764,8 +819,12 @@ export default function BulkBackup() {
 
             <div style={{ marginLeft: 'auto', display: 'flex', alignItems: 'center', gap: '8px' }}>
               <button
-                onClick={loadBackups}
-                disabled={loading}
+                onClick={() => {
+                  loadBackups(true)
+                  fetchFleet(true)
+                  showToast('Snapshot catalog synchronized.')
+                }}
+                disabled={isRefreshing}
                 title="Refresh catalog from server"
                 style={{
                   background: 'none',
@@ -775,13 +834,13 @@ export default function BulkBackup() {
                   fontSize: '12px',
                   fontWeight: '700',
                   color: '#60716B',
-                  cursor: 'pointer',
+                  cursor: isRefreshing ? 'wait' : 'pointer',
                   display: 'flex',
                   alignItems: 'center',
                   gap: '6px'
                 }}
               >
-                <RefreshCw size={12} style={{ animation: loading ? 'spin 1s linear infinite' : 'none' }} />
+                <RefreshCw size={12} style={{ animation: isRefreshing ? 'spin 1s linear infinite' : 'none' }} />
                 <span>Refresh</span>
               </button>
             </div>
@@ -866,7 +925,7 @@ export default function BulkBackup() {
                 </div>
               )}
 
-              {loading && backups.length === 0 ? (
+              {loading && !hasLoaded && backups.length === 0 ? (
                 <div style={{ padding: '60px 20px', textAlign: 'center' }}>
                   <div style={{ width: '48px', height: '48px', borderRadius: '12px', background: '#F0F4F2', display: 'flex', alignItems: 'center', justifyContent: 'center', margin: '0 auto 16px' }}>
                     <RefreshCw size={22} color="#0B2522" style={{ animation: 'spin 1.2s linear infinite' }} />

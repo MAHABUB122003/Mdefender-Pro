@@ -547,9 +547,27 @@ function BulkPerformanceContent() {
   const { wpWebsites, hasWebsites, selectedSiteId, activeWebsite } = useBulkFleet()
 
   const [strategy, setStrategy] = useState('desktop') // 'desktop' | 'mobile'
+
+  // Hydrate initial performance and telemetry cache from browser storage for 0ms instant display
+  const getInitialPerfCache = () => {
+    try {
+      const raw = typeof localStorage !== 'undefined' ? localStorage.getItem('mdf_perf_cache') : null
+      if (raw) return JSON.parse(raw)
+    } catch {}
+    return {}
+  }
+
+  const getInitialTelemetryCache = () => {
+    try {
+      const raw = typeof localStorage !== 'undefined' ? localStorage.getItem('mdf_telemetry_cache') : null
+      if (raw) return JSON.parse(raw)
+    } catch {}
+    return null
+  }
+
+  const [perfData, setPerfData] = useState(() => getInitialPerfCache())
+  const [originTelemetry, setOriginTelemetry] = useState(() => getInitialTelemetryCache())
   const [loadingAudit, setLoadingAudit] = useState(false)
-  const [perfData, setPerfData] = useState({})
-  const [originTelemetry, setOriginTelemetry] = useState(null)
   const [loadingTelemetry, setLoadingTelemetry] = useState(false)
   const [toastMsg, setToastMsg] = useState(null)
   const [showHelpModal, setShowHelpModal] = useState(false)
@@ -575,19 +593,29 @@ function BulkPerformanceContent() {
 
   const primarySiteId = primarySite ? (primarySite.id || primarySite._id) : null
 
-  // Fetch or trigger performance audit
+  // Fetch or trigger performance audit (silent background sync if already cached)
   const fetchAudit = useCallback(async (siteId, currentStrategy, force = false, notify = false) => {
     if (!siteId) return
-    setLoadingAudit(true)
+    const cacheKey = `${siteId}_${currentStrategy}`
+    const existingAudit = perfData[cacheKey]
+    if (force || !existingAudit) {
+      setLoadingAudit(true)
+    }
     try {
       const res = force
         ? await api.runPerformanceAudit(siteId, currentStrategy, true)
         : await api.getWebsitePerformance(siteId, currentStrategy)
       const data = res?.data || res
-      setPerfData(prev => ({
-        ...prev,
-        [`${siteId}_${currentStrategy}`]: data
-      }))
+      setPerfData(prev => {
+        const next = {
+          ...prev,
+          [cacheKey]: data
+        }
+        try {
+          localStorage.setItem('mdf_perf_cache', JSON.stringify(next))
+        } catch {}
+        return next
+      })
       if (notify) {
         showToast(`${currentStrategy === 'mobile' ? 'Mobile' : 'Desktop'} audit complete: Score ${data?.score || 100}/100`)
       }
@@ -596,7 +624,7 @@ function BulkPerformanceContent() {
     } finally {
       setLoadingAudit(false)
     }
-  }, [])
+  }, [perfData])
 
   useEffect(() => {
     if (primarySiteId) {
@@ -604,14 +632,19 @@ function BulkPerformanceContent() {
     }
   }, [primarySiteId, strategy, fetchAudit])
 
-  // Fetch origin server telemetry
+  // Fetch origin server telemetry (silent background sync if already cached)
   useEffect(() => {
     if (primarySiteId) {
-      setLoadingTelemetry(true)
+      if (!originTelemetry) setLoadingTelemetry(true)
       api.getWebsiteTelemetry(primarySiteId)
         .then(res => {
           const d = res?.data || res
-          if (d && typeof d === 'object') setOriginTelemetry(d)
+          if (d && typeof d === 'object') {
+            setOriginTelemetry(d)
+            try {
+              localStorage.setItem('mdf_telemetry_cache', JSON.stringify(d))
+            } catch {}
+          }
         })
         .catch(err => console.debug('Origin telemetry not available:', err))
         .finally(() => setLoadingTelemetry(false))
