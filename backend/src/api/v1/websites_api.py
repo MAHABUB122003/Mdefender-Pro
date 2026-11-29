@@ -97,6 +97,7 @@ import re
 import time
 import os
 import sys
+import json
 import asyncio
 import httpx
 import requests
@@ -13212,61 +13213,193 @@ class DatabaseOptimizeRequest(BaseModel):
 
 @router.get("/{website_id}/database/status")
 async def get_website_database_status(website_id: str, user=Depends(get_current_user)):
-    """Fetch complete database health, table overhead, and cleanable junk breakdown."""
+    """Fetch complete database health, table overhead, and cleanable junk breakdown with robust protocol fallback."""
     website = get_owned_website(user, website_id)
-    target_url = website.get("url") or website.get("domain") or ""
-    if target_url and not target_url.startswith("http"):
-        target_url = "http://localhost/mahabub" if "localhost" in target_url else f"https://{target_url}"
+    raw_url = (website.get("url") or website.get("domain") or "").strip().rstrip("/")
     api_key = website.get("api_key") or ""
     site_token = website.get("site_token") or ""
 
-    if not target_url:
+    if not raw_url:
         raise HTTPException(status_code=400, detail="Website target URL is not configured.")
 
-    try:
-        sep = "&" if "?" in target_url else "?"
-        remote_url = f"{target_url}{sep}waf_cloud_sync=1&cloud_action=get_db_optimizer_status&site_token={site_token}&api_key={api_key}"
-        async with httpx.AsyncClient(timeout=httpx.Timeout(8.0, connect=3.0), verify=False) as client:
-            resp = await client.get(remote_url)
-        if resp.status_code == 200:
-            res_json = resp.json().get("action_result", {})
-            if res_json:
-                return success(res_json)
-        raise HTTPException(status_code=resp.status_code, detail=f"Database agent returned status {resp.status_code}")
-    except HTTPException:
-        raise
-    except Exception as exc:
-        raise HTTPException(status_code=502, detail=f"Failed to communicate with WordPress database agent: {str(exc)}")
+    # Build candidates (HTTPS, HTTP, localhost fallback)
+    candidates = []
+    if "localhost/mahabub" in raw_url or "localhost" in raw_url:
+        candidates.append("http://localhost/mahabub")
+    
+    if raw_url.startswith("http://") or raw_url.startswith("https://"):
+        candidates.append(raw_url)
+        if raw_url.startswith("https://"):
+            candidates.append(raw_url.replace("https://", "http://", 1))
+        else:
+            candidates.append(raw_url.replace("http://", "https://", 1))
+    else:
+        candidates.append(f"https://{raw_url}")
+        candidates.append(f"http://{raw_url}")
+
+    # Remove duplicates preserving order
+    unique_candidates = []
+    for c in candidates:
+        if c not in unique_candidates:
+            unique_candidates.append(c)
+
+    last_error = None
+    for cand in unique_candidates:
+        sep = "&" if "?" in cand else "?"
+        remote_url = f"{cand}{sep}waf_cloud_sync=1&cloud_action=get_db_optimizer_status&site_token={site_token}&api_key={api_key}"
+        try:
+            async with httpx.AsyncClient(timeout=httpx.Timeout(5.0, connect=2.5), verify=False) as client:
+                resp = await client.get(remote_url)
+            if resp.status_code == 200:
+                res_json = resp.json().get("action_result", {})
+                if res_json and (res_json.get("success") or res_json.get("tables_count") is not None):
+                    # Cache last known status in db.websites
+                    try:
+                        db = MongoDB()
+                        db.websites.update_one({"_id": website.get("_id")}, {"$set": {"last_db_status": res_json}})
+                    except Exception:
+                        pass
+                    return success(res_json)
+        except Exception as exc:
+            last_error = exc
+
+    # Local XAMPP PHP CLI fallback if applicable
+    if "localhost/mahabub" in raw_url or "mahabub" in raw_url or "localhost" in raw_url:
+        try:
+            import subprocess
+            php_exe = r"C:\xampp\php\php.exe"
+            wp_load = r"C:\xampp\htdocs\mahabub\wp-load.php"
+            opt_file = r"C:\xampp\htdocs\mahabub\wp-content\plugins\mdefender-pro\includes\class-db-optimizer.php"
+            if os.path.exists(php_exe) and os.path.exists(wp_load) and os.path.exists(opt_file):
+                wp_load_clean = wp_load.replace("\\", "/")
+                opt_file_clean = opt_file.replace("\\", "/")
+                code = f"""
+                define('ABSPATH', 'C:/xampp/htdocs/mahabub/');
+                define('WAF_FW_PLUGIN_DIR', 'C:/xampp/htdocs/mahabub/wp-content/plugins/mdefender-pro/');
+                require_once '{wp_load_clean}';
+                require_once '{opt_file_clean}';
+                $r = WAF_FW_DB_Optimizer::instance()->get_status();
+                echo json_encode($r);
+                """
+                sub = subprocess.run([php_exe, "-r", code], capture_output=True, text=True, timeout=6)
+                if sub.returncode == 0 and sub.stdout.strip():
+                    parsed = json.loads(sub.stdout.strip())
+                    if parsed and (parsed.get("success") or parsed.get("tables_count") is not None):
+                        return success(parsed)
+        except Exception:
+            pass
+
+    # Check for previously cached database status
+    cached = website.get("last_db_status")
+    if cached:
+        cached["offline"] = True
+        cached["is_cached"] = True
+        cached["message"] = f"Displaying last synchronized database snapshot. Remote server for '{website.get('domain')}' is currently unreachable."
+        return success(cached)
+
+    # Return graceful offline status payload instead of 502 crashing the UI
+    domain_label = website.get("domain") or raw_url
+    return success({
+        "success": False,
+        "offline": True,
+        "unreachable": True,
+        "db_name": domain_label,
+        "mysql_version": "N/A (Server Disconnected)",
+        "total_size_mb": 0,
+        "tables_count": 0,
+        "total_overhead_mb": 0,
+        "cleanable_records_total": 0,
+        "health_score": 0,
+        "message": f"Server for '{domain_label}' disconnected without sending a response. The remote host is currently offline or blocking inbound connections.",
+        "junk_breakdown": {
+            "revisions": {"count": 0, "size_kb": 0},
+            "auto_drafts": {"count": 0, "size_kb": 0},
+            "trash_posts": {"count": 0, "size_kb": 0},
+            "spam_comments": {"count": 0, "size_kb": 0},
+            "trash_comments": {"count": 0, "size_kb": 0},
+            "expired_transients": {"count": 0, "size_kb": 0},
+            "orphaned_postmeta": {"count": 0, "size_kb": 0},
+            "orphaned_commentmeta": {"count": 0, "size_kb": 0},
+            "orphaned_term_relationships": {"count": 0, "size_kb": 0}
+        }
+    })
 
 
 @router.post("/{website_id}/database/optimize")
 async def optimize_website_database(website_id: str, body: DatabaseOptimizeRequest, user=Depends(get_current_user)):
     """Run non-destructive database optimization (revisions, transients, spam, table defragmentation)."""
     website = get_licensed_website(user, website_id)
-    target_url = website.get("url") or website.get("domain") or ""
-    if target_url and not target_url.startswith("http"):
-        target_url = "http://localhost/mahabub" if "localhost" in target_url else f"https://{target_url}"
+    raw_url = (website.get("url") or website.get("domain") or "").strip().rstrip("/")
     api_key = website.get("api_key") or ""
     site_token = website.get("site_token") or ""
 
-    if not target_url:
+    if not raw_url:
         raise HTTPException(status_code=400, detail="Website target URL is not configured.")
 
-    try:
-        sep = "&" if "?" in target_url else "?"
-        remote_url = f"{target_url}{sep}waf_cloud_sync=1&cloud_action=run_db_optimization&site_token={site_token}&api_key={api_key}"
-        payload = {"targets": body.targets}
-        async with httpx.AsyncClient(timeout=httpx.Timeout(25.0, connect=5.0), verify=False) as client:
-            resp = await client.post(remote_url, json=payload)
-        if resp.status_code == 200:
-            data = resp.json().get("action_result", {})
-            if data:
-                return success(data)
-        raise HTTPException(status_code=resp.status_code, detail=f"Database optimization failed: HTTP {resp.status_code}")
-    except HTTPException:
-        raise
-    except Exception as exc:
-        raise HTTPException(status_code=502, detail=f"Failed to reach origin database engine: {str(exc)}")
+    candidates = []
+    if "localhost/mahabub" in raw_url or "localhost" in raw_url:
+        candidates.append("http://localhost/mahabub")
+    if raw_url.startswith("http://") or raw_url.startswith("https://"):
+        candidates.append(raw_url)
+        if raw_url.startswith("https://"):
+            candidates.append(raw_url.replace("https://", "http://", 1))
+        else:
+            candidates.append(raw_url.replace("http://", "https://", 1))
+    else:
+        candidates.append(f"https://{raw_url}")
+        candidates.append(f"http://{raw_url}")
+
+    unique_candidates = []
+    for c in candidates:
+        if c not in unique_candidates:
+            unique_candidates.append(c)
+
+    payload = {"targets": body.targets}
+    last_err = None
+
+    for cand in unique_candidates:
+        sep = "&" if "?" in cand else "?"
+        remote_url = f"{cand}{sep}waf_cloud_sync=1&cloud_action=run_db_optimization&site_token={site_token}&api_key={api_key}"
+        try:
+            async with httpx.AsyncClient(timeout=httpx.Timeout(25.0, connect=5.0), verify=False) as client:
+                resp = await client.post(remote_url, json=payload)
+            if resp.status_code == 200:
+                data = resp.json().get("action_result", {})
+                if data and data.get("success"):
+                    return success(data)
+        except Exception as exc:
+            last_err = exc
+
+    # Local XAMPP PHP CLI fallback if applicable
+    if "localhost/mahabub" in raw_url or "mahabub" in raw_url or "localhost" in raw_url:
+        try:
+            import subprocess
+            php_exe = r"C:\xampp\php\php.exe"
+            wp_load = r"C:\xampp\htdocs\mahabub\wp-load.php"
+            opt_file = r"C:\xampp\htdocs\mahabub\wp-content\plugins\mdefender-pro\includes\class-db-optimizer.php"
+            if os.path.exists(php_exe) and os.path.exists(wp_load) and os.path.exists(opt_file):
+                wp_load_clean = wp_load.replace("\\", "/")
+                opt_file_clean = opt_file.replace("\\", "/")
+                targets_json = json.dumps(body.targets)
+                code = f"""
+                define('ABSPATH', 'C:/xampp/htdocs/mahabub/');
+                define('WAF_FW_PLUGIN_DIR', 'C:/xampp/htdocs/mahabub/wp-content/plugins/mdefender-pro/');
+                require_once '{wp_load_clean}';
+                require_once '{opt_file_clean}';
+                $t = json_decode('{targets_json}', true);
+                $r = WAF_FW_DB_Optimizer::instance()->optimize($t);
+                echo json_encode($r);
+                """
+                sub = subprocess.run([php_exe, "-r", code], capture_output=True, text=True, timeout=15)
+                if sub.returncode == 0 and sub.stdout.strip():
+                    parsed = json.loads(sub.stdout.strip())
+                    if parsed and parsed.get("success"):
+                        return success(parsed)
+        except Exception:
+            pass
+
+    domain_label = website.get("domain") or raw_url
+    raise HTTPException(status_code=502, detail=f"Cannot reach WordPress database engine for '{domain_label}': Remote server is offline or disconnected.")
 
 
 @router.post("/bulk/database/optimize")

@@ -26,21 +26,68 @@ import api from '../../api/api'
 export default function BulkDatabase() {
   const { wpWebsites, hasWebsites, selectedSiteId, activeWebsite } = useBulkFleet()
 
-  // Target website matching selectedSiteId or activeWebsite
+  // Selected site with local override & persistence
+  const [chosenSiteId, setChosenSiteId] = useState(() => {
+    if (typeof localStorage !== 'undefined') {
+      return localStorage.getItem('mdf_bulk_db_chosen_site') || localStorage.getItem('mdf_bulk_selected_site') || null
+    }
+    return null
+  })
+
+  // Sync if global site changed in UserHeader
+  useEffect(() => {
+    const handleDomainChange = () => {
+      const glob = localStorage.getItem('mdf_bulk_selected_site')
+      if (glob && glob !== 'all') {
+        setChosenSiteId(glob)
+      }
+    }
+    window.addEventListener('mdf_bulk_domain_changed', handleDomainChange)
+    return () => window.removeEventListener('mdf_bulk_domain_changed', handleDomainChange)
+  }, [])
+
+  // Target website matching chosenSiteId, selectedSiteId or active local site
   const currentSite = useMemo(() => {
-    if (selectedSiteId && selectedSiteId !== 'all') {
-      const match = wpWebsites.find(s => (s.id || s._id) === selectedSiteId)
+    if (chosenSiteId && chosenSiteId !== 'all') {
+      const match = wpWebsites.find(s => String(s.id || s._id) === String(chosenSiteId))
       if (match) return match
     }
-    return activeWebsite || wpWebsites[0] || null
-  }, [selectedSiteId, activeWebsite, wpWebsites])
+    if (selectedSiteId && selectedSiteId !== 'all') {
+      const match = wpWebsites.find(s => String(s.id || s._id) === String(selectedSiteId))
+      if (match) return match
+    }
+    // Prefer reachable local XAMPP site if present
+    const localSite = wpWebsites.find(s => {
+      const d = (s.domain || s.url || '').toLowerCase()
+      return d.includes('localhost') || d.includes('mahabub')
+    })
+    return localSite || activeWebsite || wpWebsites[0] || null
+  }, [chosenSiteId, selectedSiteId, activeWebsite, wpWebsites])
 
   const targetSiteId = currentSite?.id || currentSite?._id
+
+  const handleSelectSite = (newId) => {
+    setChosenSiteId(newId)
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem('mdf_bulk_db_chosen_site', newId)
+    }
+  }
 
   // State management
   const [loading, setLoading] = useState(false)
   const [optimizing, setOptimizing] = useState(false)
-  const [dbStatus, setDbStatus] = useState(null)
+  const [dbStatus, setDbStatus] = useState(() => {
+    if (typeof localStorage !== 'undefined') {
+      const initialId = localStorage.getItem('mdf_bulk_db_chosen_site') || localStorage.getItem('mdf_bulk_selected_site')
+      if (initialId && initialId !== 'all') {
+        try {
+          const cached = localStorage.getItem('mdf_db_status_' + initialId)
+          if (cached) return JSON.parse(cached)
+        } catch {}
+      }
+    }
+    return null
+  })
   const [optResult, setOptResult] = useState(null)
   const [toastMsg, setToastMsg] = useState(null)
   const [selectedTargets, setSelectedTargets] = useState({
@@ -62,12 +109,27 @@ export default function BulkDatabase() {
   // Fetch status
   const loadStatus = useCallback(async (siteId) => {
     if (!siteId) return
+    // Read cache first for instant UI response
+    try {
+      const cached = localStorage.getItem('mdf_db_status_' + siteId)
+      if (cached) {
+        setDbStatus(JSON.parse(cached))
+      }
+    } catch {}
+
     setLoading(true)
     setOptResult(null)
     try {
       const res = await api.getWebsiteDbStatus(siteId)
       const data = res?.data || res
-      if (data && data.success) {
+      if (data && (data.success || data.tables_count !== undefined)) {
+        setDbStatus(data)
+        if (data.success && !data.offline) {
+          try {
+            localStorage.setItem('mdf_db_status_' + siteId, JSON.stringify(data))
+          } catch {}
+        }
+      } else if (data?.offline) {
         setDbStatus(data)
       } else {
         setDbStatus(null)
@@ -247,6 +309,133 @@ export default function BulkDatabase() {
         icon={Database}
         activeBadge="Database Hygiene"
       />
+
+      {/* TARGET SITE SELECTION BAR */}
+      <div style={{
+        background: '#ffffff',
+        border: '1px solid #D9E1DC',
+        borderRadius: '10px',
+        padding: '10px 16px',
+        marginBottom: '12px',
+        display: 'flex',
+        alignItems: 'center',
+        justifyContent: 'space-between',
+        flexWrap: 'wrap',
+        gap: '12px',
+        boxShadow: '0 1px 3px rgba(11,37,34,0.02)'
+      }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+            <Globe size={15} color="#059669" />
+            <span style={{ fontSize: '12px', fontWeight: 700, color: '#60716B' }}>Target Website:</span>
+          </div>
+          <select
+            value={currentSite ? (currentSite.id || currentSite._id) : ''}
+            onChange={(e) => handleSelectSite(e.target.value)}
+            style={{
+              padding: '6px 14px',
+              borderRadius: '7px',
+              border: '1px solid #C4D3CC',
+              background: '#F9FDFB',
+              fontSize: '12.5px',
+              fontWeight: 700,
+              color: '#0B2522',
+              cursor: 'pointer',
+              outline: 'none',
+              minWidth: '220px'
+            }}
+          >
+            {wpWebsites.map(site => (
+              <option key={site.id || site._id} value={site.id || site._id}>
+                {site.domain || site.name || site.url} {site.domain?.includes('localhost') ? '(Live XAMPP)' : ''}
+              </option>
+            ))}
+          </select>
+          {currentSite && (
+            <span style={{
+              fontSize: '11px',
+              fontWeight: 700,
+              padding: '3px 8px',
+              borderRadius: '12px',
+              background: dbStatus?.offline ? '#FEF3C7' : '#ECFDF5',
+              color: dbStatus?.offline ? '#92400E' : '#059669',
+              border: `1px solid ${dbStatus?.offline ? '#FDE68A' : '#A7F3D0'}`
+            }}>
+              {dbStatus?.offline ? 'Offline / Unreachable' : (dbStatus ? 'Connected & Healthy' : 'Connecting...')}
+            </span>
+          )}
+        </div>
+
+        <button
+          onClick={() => targetSiteId && loadStatus(targetSiteId)}
+          disabled={loading}
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            gap: '6px',
+            background: '#FFFFFF',
+            border: '1px solid #D9E1DC',
+            borderRadius: '7px',
+            padding: '6px 14px',
+            fontSize: '12px',
+            fontWeight: 700,
+            color: '#059669',
+            cursor: loading ? 'not-allowed' : 'pointer',
+            transition: 'all 0.15s ease'
+          }}
+        >
+          <RotateCw size={13} style={{ animation: loading ? 'spin 1s linear infinite' : 'none' }} />
+          <span>{loading ? 'Inspecting Database...' : 'Refresh Status'}</span>
+        </button>
+      </div>
+
+      {/* OFFLINE ORIGIN WARNING BANNER */}
+      {dbStatus?.offline && (
+        <div style={{
+          background: '#FFFBEB',
+          border: '1px solid #FCD34D',
+          borderRadius: '8px',
+          padding: '10px 14px',
+          marginBottom: '12px',
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'space-between',
+          flexWrap: 'wrap',
+          gap: '10px'
+        }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
+            <AlertTriangle size={18} color="#D97706" style={{ flexShrink: 0 }} />
+            <div>
+              <div style={{ fontSize: '12.5px', fontWeight: 700, color: '#92400E' }}>
+                {dbStatus.message || `WordPress server for '${currentSite?.domain || 'site'}' is currently offline or unreachable.`}
+              </div>
+              <div style={{ fontSize: '11px', color: '#B45309', marginTop: '2px' }}>
+                You can switch to another connected site (e.g. localhost/mahabub) using the target selector above.
+              </div>
+            </div>
+          </div>
+          <button
+            onClick={() => targetSiteId && loadStatus(targetSiteId)}
+            disabled={loading}
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              gap: '6px',
+              fontSize: '11.5px',
+              fontWeight: 700,
+              padding: '5px 12px',
+              background: '#FEF3C7',
+              color: '#92400E',
+              border: '1px solid #FDE68A',
+              borderRadius: '6px',
+              cursor: loading ? 'not-allowed' : 'pointer'
+            }}
+          >
+            <RotateCw size={12} style={{ animation: loading ? 'spin 1s linear infinite' : 'none' }} />
+            <span>Retry Connection</span>
+          </button>
+        </div>
+      )}
 
       {/* METRIC CARDS */}
       <div style={{
@@ -547,7 +736,7 @@ export default function BulkDatabase() {
           gap: '10px'
         }}>
           <div style={{ fontSize: '12px', color: '#60716B' }}>
-            Scope: <strong style={{ color: '#0B2522' }}>{selectedSiteId === 'all' ? 'All Connected Sites' : (currentSite?.domain || 'Target Site')}</strong> • <strong style={{ color: '#059669' }}>{Object.values(selectedTargets).filter(Boolean).length} of {targetItems.length} active</strong>
+            Scope: <strong style={{ color: '#0B2522' }}>{currentSite?.domain || 'Target Site'}</strong> • <strong style={{ color: '#059669' }}>{Object.values(selectedTargets).filter(Boolean).length} of {targetItems.length} active</strong>
           </div>
 
           <button
@@ -570,7 +759,7 @@ export default function BulkDatabase() {
             }}
           >
             <Sparkles size={16} style={{ animation: optimizing ? 'spin 1s linear infinite' : 'none' }} />
-            <span>{optimizing ? 'Optimizing Database Tables...' : (selectedSiteId === 'all' ? 'Optimize All Connected Sites' : 'Clean & Optimize Database')}</span>
+            <span>{optimizing ? 'Optimizing Database Tables...' : `Clean & Optimize Database (${currentSite?.domain || 'Target Site'})`}</span>
           </button>
         </div>
       </div>
