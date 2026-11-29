@@ -1010,16 +1010,20 @@ Report Generated: ${new Date().toISOString()}`
   }
 
   const handleToggleHoldPress = async () => {
-    let nextVal = !securityConfig.hold_press_enabled
-    const prevConfig = securityConfig
-    const updated = { ...securityConfig, hold_press_enabled: nextVal }
-    setSecurityConfig(updated)
-    try {
-      if (typeof localStorage !== 'undefined') {
-        localStorage.setItem('mdf_cached_security_config', JSON.stringify(updated))
-      }
-    } catch (e) {}
+    let nextVal = false
+    setSecurityConfig(prev => {
+      nextVal = !prev.hold_press_enabled
+      const updated = { ...prev, hold_press_enabled: nextVal }
+      try {
+        if (typeof localStorage !== 'undefined') {
+          localStorage.setItem('mdf_cached_security_config', JSON.stringify(updated))
+        }
+      } catch (e) {}
+      return updated
+    })
+
     setAdminLoginFeedback(nextVal ? '⚡ Enabling Hold Press...' : '⚡ Disabling Hold Press...')
+
     try {
       const payload = {
         hold_press_enabled: nextVal,
@@ -1030,16 +1034,14 @@ Report Generated: ${new Date().toISOString()}`
       const isSuccess = res?.status === 'success' || res?.success === true || res?.saved === true || Boolean(res?.config) || Boolean(res?.data)
       if (isSuccess) {
         setAdminLoginFeedback(nextVal ? '✓ Biometric Hold Press active & synchronized!' : '✓ Biometric Hold Press disabled & synchronized!')
-        const returnedConfig = res.config || res.data?.config
-        if (returnedConfig) {
-          setSecurityConfig(prev => {
-            const merged = { ...prev, ...returnedConfig, hold_press_enabled: nextVal }
-            try {
-              localStorage.setItem('mdf_cached_security_config', JSON.stringify(merged))
-            } catch (e) {}
-            return merged
-          })
-        }
+        // ONLY update hold_press_enabled, never overwrite turnstile_enabled or other independent keys!
+        setSecurityConfig(prev => {
+          const updated = { ...prev, hold_press_enabled: nextVal }
+          try {
+            localStorage.setItem('mdf_cached_security_config', JSON.stringify(updated))
+          } catch (e) {}
+          return updated
+        })
         setTimeout(() => setAdminLoginFeedback(''), 3000)
       } else {
         console.warn('Sync non-success payload:', res)
@@ -1048,7 +1050,7 @@ Report Generated: ${new Date().toISOString()}`
     } catch (err) {
       console.error('Hold Press sync error:', err)
       if (err.message && err.message.toLowerCase().includes('unauthorized')) {
-        setSecurityConfig(prevConfig)
+        setSecurityConfig(prev => ({ ...prev, hold_press_enabled: !nextVal }))
         setAdminLoginFeedback('Session expired. Please log in again.')
       } else {
         setAdminLoginFeedback('⚠️ Local state saved. Background sync in progress.')
@@ -1058,16 +1060,20 @@ Report Generated: ${new Date().toISOString()}`
   }
 
   const handleToggleVisitorBotShield = async () => {
-    let nextVal = !securityConfig.turnstile_enabled
-    const prevConfig = securityConfig
-    const updated = { ...securityConfig, turnstile_enabled: nextVal }
-    setSecurityConfig(updated)
-    try {
-      if (typeof localStorage !== 'undefined') {
-        localStorage.setItem('mdf_cached_security_config', JSON.stringify(updated))
-      }
-    } catch (e) {}
+    let nextVal = false
+    setSecurityConfig(prev => {
+      nextVal = !prev.turnstile_enabled
+      const updated = { ...prev, turnstile_enabled: nextVal }
+      try {
+        if (typeof localStorage !== 'undefined') {
+          localStorage.setItem('mdf_cached_security_config', JSON.stringify(updated))
+        }
+      } catch (e) {}
+      return updated
+    })
+
     setVisitorBotFeedback(nextVal ? '⚡ Enabling Visitor Bot Shield...' : '⚡ Disabling Bot Shield...')
+
     try {
       const payload = {
         turnstile_enabled: nextVal,
@@ -1079,16 +1085,14 @@ Report Generated: ${new Date().toISOString()}`
       const isSuccess = res?.status === 'success' || res?.success === true || res?.saved === true || Boolean(res?.config) || Boolean(res?.data)
       if (isSuccess) {
         setVisitorBotFeedback(nextVal ? '✓ Visitor Bot Shield active & synchronized!' : '✓ Visitor Bot Shield disabled & synchronized!')
-        const returnedConfig = res.config || res.data?.config
-        if (returnedConfig) {
-          setSecurityConfig(prev => {
-            const merged = { ...prev, ...returnedConfig, turnstile_enabled: nextVal }
-            try {
-              localStorage.setItem('mdf_cached_security_config', JSON.stringify(merged))
-            } catch (e) {}
-            return merged
-          })
-        }
+        // ONLY update turnstile_enabled, never overwrite hold_press_enabled or other independent keys!
+        setSecurityConfig(prev => {
+          const updated = { ...prev, turnstile_enabled: nextVal }
+          try {
+            localStorage.setItem('mdf_cached_security_config', JSON.stringify(updated))
+          } catch (e) {}
+          return updated
+        })
         setTimeout(() => setVisitorBotFeedback(''), 3000)
       } else {
         console.warn('Sync non-success payload:', res)
@@ -1097,7 +1101,7 @@ Report Generated: ${new Date().toISOString()}`
     } catch (err) {
       console.error('Visitor Bot Shield sync error:', err)
       if (err.message && err.message.toLowerCase().includes('unauthorized')) {
-        setSecurityConfig(prevConfig)
+        setSecurityConfig(prev => ({ ...prev, turnstile_enabled: !nextVal }))
         setVisitorBotFeedback('Session expired. Please log in again.')
       } else {
         setVisitorBotFeedback('⚠️ Local state saved. Background sync in progress.')
@@ -1119,7 +1123,11 @@ Report Generated: ${new Date().toISOString()}`
       const res = await api.updateUserSecurityConfig(payload)
       if (res?.status === 'success' || (res && res.status !== 'error')) {
         setAdminLoginFeedback('✓ Admin login security saved & synchronized to WordPress!')
-        if (res.config) setSecurityConfig(prev => ({ ...prev, ...res.config }))
+        setSecurityConfig(prev => ({
+          ...prev,
+          hold_press_enabled: Boolean(securityConfig.hold_press_enabled),
+          hold_press_duration_ms: Number(securityConfig.hold_press_duration_ms) || 2000
+        }))
         setTimeout(() => setAdminLoginFeedback(''), 4000)
       } else {
         setAdminLoginFeedback(res?.message || 'Failed to save admin login security.')
@@ -1145,7 +1153,12 @@ Report Generated: ${new Date().toISOString()}`
       const res = await api.updateUserSecurityConfig(payload)
       if (res?.status === 'success' || (res && res.status !== 'error')) {
         setVisitorBotFeedback('✓ Visitor bot shield saved & synchronized to WordPress!')
-        if (res.config) setSecurityConfig(prev => ({ ...prev, ...res.config }))
+        setSecurityConfig(prev => ({
+          ...prev,
+          turnstile_enabled: Boolean(securityConfig.turnstile_enabled),
+          turnstile_mode: securityConfig.turnstile_mode || 'site_wide',
+          turnstile_theme: securityConfig.turnstile_theme || 'auto'
+        }))
         setTimeout(() => setVisitorBotFeedback(''), 4000)
       } else {
         setVisitorBotFeedback(res?.message || 'Failed to save visitor bot shield.')

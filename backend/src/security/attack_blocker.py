@@ -224,6 +224,7 @@ class AttackBlocker:
     def save_user_settings(self, user_id, data):
         u_str = str(user_id)
         now_dt = datetime.now()
+        _GLOBAL_SETTINGS_CACHE.pop(u_str, None)
         existing = self.get_user_settings(user_id)
 
         def _val(key, default, cast_fn=None):
@@ -286,41 +287,35 @@ class AttackBlocker:
         if hasattr(self, '_settings_cache'):
             self._settings_cache.clear()
 
-        # Synchronize security settings to user websites collection
+        # Synchronize security settings to user websites collection (only fields explicitly passed in data)
         scope = update_data['two_factor_scope']
         tf_enabled = update_data['two_factor_enabled']
-        site_updates = {
-            'login_two_factor': tf_enabled,
-            'two_factor_enabled': tf_enabled,
-            'two_factor_roles': update_data['two_factor_roles'],
-            'hold_press_enabled': update_data['hold_press_enabled'],
-            'hold_press_duration_ms': update_data['hold_press_duration_ms'],
-            'turnstile_enabled': update_data['turnstile_enabled'],
-            'turnstile_mode': update_data['turnstile_mode'],
-            'turnstile_theme': update_data['turnstile_theme'],
-            'rate_limit_per_minute': update_data.get('rate_limit_per_minute', 120),
-            'auto_block_enabled': update_data.get('auto_block_enabled', True),
-            'auto_block_threshold': update_data.get('auto_block_threshold', 10),
-            'auto_block_window_hours': update_data.get('auto_block_window_hours', 24),
-            'auto_block_duration_hours': update_data.get('auto_block_duration_hours', 24),
-            'ddos_mitigation_enabled': update_data.get('ddos_mitigation_enabled', True),
-            'admin_bruteforce_protection': update_data.get('admin_bruteforce_protection', True),
-            'auto_block_permanent': update_data.get('auto_block_permanent', False),
-            'login_lockout_threshold': update_data.get('login_lockout_threshold', 5),
-            'login_lockout_duration_minutes': update_data.get('login_lockout_duration_minutes', 60),
-            'login_lockout_scope': update_data.get('login_lockout_scope', 'gateway_only'),
-            'rate_limit_action': update_data.get('rate_limit_action', 'throttle_429'),
-        }
-        if scope == 'all':
-            self.db.websites.update_many(
-                {'$or': [{'user_id': u_str}, {'added_by_user_id': u_str}]},
-                {'$set': site_updates}
-            )
-        else:
-            self.db.websites.update_one(
-                {'$and': [{'$or': [{'_id': scope}, {'domain': scope}, {'id': scope}]}, {'$or': [{'user_id': u_str}, {'added_by_user_id': u_str}]}]},
-                {'$set': site_updates}
-            )
+        site_keys = [
+            'login_two_factor', 'two_factor_enabled', 'two_factor_roles',
+            'hold_press_enabled', 'hold_press_duration_ms',
+            'turnstile_enabled', 'turnstile_mode', 'turnstile_theme',
+            'rate_limit_per_minute', 'auto_block_enabled', 'auto_block_threshold',
+            'auto_block_window_hours', 'auto_block_duration_hours', 'ddos_mitigation_enabled',
+            'admin_bruteforce_protection', 'auto_block_permanent', 'login_lockout_threshold',
+            'login_lockout_duration_minutes', 'login_lockout_scope', 'rate_limit_action'
+        ]
+        site_updates = {}
+        for k in site_keys:
+            if data and k in data:
+                site_updates[k] = update_data[k]
+
+        if site_updates:
+            site_updates['updated_at'] = now_dt
+            if scope == 'all':
+                self.db.websites.update_many(
+                    {'$or': [{'user_id': u_str}, {'added_by_user_id': u_str}]},
+                    {'$set': site_updates}
+                )
+            else:
+                self.db.websites.update_one(
+                    {'$and': [{'$or': [{'_id': scope}, {'domain': scope}, {'id': scope}]}, {'$or': [{'user_id': u_str}, {'added_by_user_id': u_str}]}]},
+                    {'$set': site_updates}
+                )
 
         return {
             'auto_block_enabled': update_data['auto_block_enabled'],
