@@ -33,7 +33,7 @@ import api from '../../api/api'
 
 // ── Shimmer Loading Skeleton for Hardening ──────────────────────────────────
 const HardeningSkeleton = () => (
-  <div style={{ animation: 'mdfFadeIn 0.2s ease-out' }}>
+  <div>
     {/* Banner Skeleton */}
     <div style={{
       background: '#ffffff',
@@ -221,7 +221,10 @@ export default function BulkHardening() {
   const loadHardeningOverview = async (siteId) => {
     if (!siteId || siteId === 'all') return
     try {
-      setLoading(true)
+      // Silent background sync if already loaded; only show skeleton on fresh first-time visit
+      if (!hasLoaded) {
+        setLoading(true)
+      }
       const res = await api.getHardeningOverview(siteId)
       const data = res?.data || res || {}
       setOverview(data)
@@ -647,7 +650,7 @@ export default function BulkHardening() {
       {!hasLoaded ? (
         <HardeningSkeleton />
       ) : (
-        <div style={{ animation: 'mdfFadeIn 0.22s ease-out' }}>
+        <div>
           {/* INTERACTIVE CIRCULAR SECURITY BALL (ORB) & EXECUTIVE STATUS BANNER */}
           <div style={{
             background: '#ffffff',

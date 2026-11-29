@@ -303,7 +303,7 @@ export default function UserLayout({ children, onLogout }) {
           </SilentErrorBoundary>
           <ContentErrorBoundary location={location}>
             <Suspense fallback={<InnerContentFallback />}>
-              <div key={location.pathname} className="mdf-page-transition">
+              <div className="user-page-container">
                 {children || <Outlet />}
               </div>
             </Suspense>

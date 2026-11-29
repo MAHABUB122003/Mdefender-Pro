@@ -159,7 +159,7 @@ export default function UserBlacklist({ activeMode }) {
   })
   const [loading, setLoading] = useState(() => {
     const c = userStore.get('blacklist')
-    return !(Array.isArray(c) && c.length > 0)
+    return c === undefined || c === null
   })
   const [refreshing, setRefreshing] = useState(false)
   const [showModal, setShowModal] = useState(false)
@@ -190,7 +190,7 @@ export default function UserBlacklist({ activeMode }) {
   })
   const [whitelistLoading, setWhitelistLoading] = useState(() => {
     const c = userStore.get('whitelist')
-    return !(Array.isArray(c) && c.length > 0)
+    return c === undefined || c === null
   })
   const [showWhitelistModal, setShowWhitelistModal] = useState(false)
   const [whitelistForm, setWhitelistForm] = useState({ ip: '', reason: '', website_id: 'all' })
@@ -204,7 +204,7 @@ export default function UserBlacklist({ activeMode }) {
   })
   const [countryLoading, setCountryLoading] = useState(() => {
     const c = userStore.get('country_blocks')
-    return !(Array.isArray(c) && c.length > 0)
+    return c === undefined || c === null
   })
   const [selectedCountry, setSelectedCountry] = useState('CN')
   const [selectedRegion, setSelectedRegion] = useState('All')
@@ -643,7 +643,7 @@ export default function UserBlacklist({ activeMode }) {
           animation: mdfShimmer 1.5s infinite ease-in-out;
         }
         .mdf-tab-pane {
-          animation: mdfFadeIn 0.22s cubic-bezier(0.16, 1, 0.3, 1);
+          /* Instant 0ms transition for clean enterprise UX */
         }
       `}</style>
 
