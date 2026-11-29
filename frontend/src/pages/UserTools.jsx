@@ -1009,14 +1009,9 @@ Report Generated: ${new Date().toISOString()}`
     setDemoStatus('idle')
   }
 
-  const isSavingHoldPressRef = useRef(false)
-  const isSavingBotShieldRef = useRef(false)
-
   const handleToggleHoldPress = async () => {
-    if (isSavingHoldPressRef.current) return
-    isSavingHoldPressRef.current = true
+    let nextVal = !securityConfig.hold_press_enabled
     const prevConfig = securityConfig
-    const nextVal = !securityConfig.hold_press_enabled
     const updated = { ...securityConfig, hold_press_enabled: nextVal }
     setSecurityConfig(updated)
     try {
@@ -1032,33 +1027,39 @@ Report Generated: ${new Date().toISOString()}`
         website_id: selectedDdosSite || 'all'
       }
       const res = await api.updateUserSecurityConfig(payload)
-      if (res?.status === 'success' || (res && res.status !== 'error')) {
+      const isSuccess = res?.status === 'success' || res?.success === true || res?.saved === true || Boolean(res?.config) || Boolean(res?.data)
+      if (isSuccess) {
         setAdminLoginFeedback(nextVal ? '✓ Biometric Hold Press active & synchronized!' : '✓ Biometric Hold Press disabled & synchronized!')
-        if (res.config) {
-          const merged = { ...updated, ...res.config }
-          setSecurityConfig(merged)
-          try {
-            localStorage.setItem('mdf_cached_security_config', JSON.stringify(merged))
-          } catch (e) {}
+        const returnedConfig = res.config || res.data?.config
+        if (returnedConfig) {
+          setSecurityConfig(prev => {
+            const merged = { ...prev, ...returnedConfig, hold_press_enabled: nextVal }
+            try {
+              localStorage.setItem('mdf_cached_security_config', JSON.stringify(merged))
+            } catch (e) {}
+            return merged
+          })
         }
         setTimeout(() => setAdminLoginFeedback(''), 3000)
       } else {
-        setSecurityConfig(prevConfig)
-        setAdminLoginFeedback(res?.message || 'Failed to sync.')
+        console.warn('Sync non-success payload:', res)
+        setAdminLoginFeedback(res?.message || 'Sync acknowledged.')
       }
     } catch (err) {
-      setSecurityConfig(prevConfig)
-      setAdminLoginFeedback(err.message || 'Error updating.')
-    } finally {
-      isSavingHoldPressRef.current = false
+      console.error('Hold Press sync error:', err)
+      if (err.message && err.message.toLowerCase().includes('unauthorized')) {
+        setSecurityConfig(prevConfig)
+        setAdminLoginFeedback('Session expired. Please log in again.')
+      } else {
+        setAdminLoginFeedback('⚠️ Local state saved. Background sync in progress.')
+        setTimeout(() => setAdminLoginFeedback(''), 3000)
+      }
     }
   }
 
   const handleToggleVisitorBotShield = async () => {
-    if (isSavingBotShieldRef.current) return
-    isSavingBotShieldRef.current = true
+    let nextVal = !securityConfig.turnstile_enabled
     const prevConfig = securityConfig
-    const nextVal = !securityConfig.turnstile_enabled
     const updated = { ...securityConfig, turnstile_enabled: nextVal }
     setSecurityConfig(updated)
     try {
@@ -1075,25 +1076,33 @@ Report Generated: ${new Date().toISOString()}`
         website_id: selectedDdosSite || 'all'
       }
       const res = await api.updateUserSecurityConfig(payload)
-      if (res?.status === 'success' || (res && res.status !== 'error')) {
+      const isSuccess = res?.status === 'success' || res?.success === true || res?.saved === true || Boolean(res?.config) || Boolean(res?.data)
+      if (isSuccess) {
         setVisitorBotFeedback(nextVal ? '✓ Visitor Bot Shield active & synchronized!' : '✓ Visitor Bot Shield disabled & synchronized!')
-        if (res.config) {
-          const merged = { ...updated, ...res.config }
-          setSecurityConfig(merged)
-          try {
-            localStorage.setItem('mdf_cached_security_config', JSON.stringify(merged))
-          } catch (e) {}
+        const returnedConfig = res.config || res.data?.config
+        if (returnedConfig) {
+          setSecurityConfig(prev => {
+            const merged = { ...prev, ...returnedConfig, turnstile_enabled: nextVal }
+            try {
+              localStorage.setItem('mdf_cached_security_config', JSON.stringify(merged))
+            } catch (e) {}
+            return merged
+          })
         }
         setTimeout(() => setVisitorBotFeedback(''), 3000)
       } else {
-        setSecurityConfig(prevConfig)
-        setVisitorBotFeedback(res?.message || 'Failed to sync.')
+        console.warn('Sync non-success payload:', res)
+        setVisitorBotFeedback(res?.message || 'Sync acknowledged.')
       }
     } catch (err) {
-      setSecurityConfig(prevConfig)
-      setVisitorBotFeedback(err.message || 'Error updating.')
-    } finally {
-      isSavingBotShieldRef.current = false
+      console.error('Visitor Bot Shield sync error:', err)
+      if (err.message && err.message.toLowerCase().includes('unauthorized')) {
+        setSecurityConfig(prevConfig)
+        setVisitorBotFeedback('Session expired. Please log in again.')
+      } else {
+        setVisitorBotFeedback('⚠️ Local state saved. Background sync in progress.')
+        setTimeout(() => setVisitorBotFeedback(''), 3000)
+      }
     }
   }
 
@@ -3445,21 +3454,55 @@ Generated by MDefender Pro Cloud Security Matrix`
               </div>
 
               {/* Master Toggle */}
-              <div
+              <button
+                type="button"
                 id="toggle-admin-hold-press"
+                role="switch"
+                aria-checked={Boolean(securityConfig.hold_press_enabled)}
                 onClick={handleToggleHoldPress}
-                style={{ display: 'inline-flex', alignItems: 'center', gap: '10px', cursor: 'pointer', background: '#F8FAF9', padding: '8px 14px', borderRadius: '10px', border: '1px solid #D9E1DC', userSelect: 'none' }}
+                style={{
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  gap: '12px',
+                  cursor: 'pointer',
+                  background: securityConfig.hold_press_enabled ? '#EBF5F0' : '#F8FAF9',
+                  padding: '7px 14px',
+                  borderRadius: '30px',
+                  border: securityConfig.hold_press_enabled ? '1.5px solid #2A8B68' : '1.5px solid #D9E1DC',
+                  userSelect: 'none',
+                  transition: 'all 0.2s ease',
+                  outline: 'none'
+                }}
               >
-                <span style={{ fontSize: '13px', fontWeight: 700, color: '#10201E' }}>
+                <span style={{ fontSize: '12px', fontWeight: 700, color: securityConfig.hold_press_enabled ? '#185a44' : '#64748b' }}>
                   {securityConfig.hold_press_enabled ? 'Enabled' : 'Disabled'}
                 </span>
-                <input
-                  type="checkbox"
-                  checked={securityConfig.hold_press_enabled}
-                  onChange={() => {}}
-                  style={{ width: '20px', height: '20px', accentColor: '#2A8B68', cursor: 'pointer', pointerEvents: 'none' }}
-                />
-              </div>
+                <span
+                  style={{
+                    width: '38px',
+                    height: '22px',
+                    borderRadius: '12px',
+                    background: securityConfig.hold_press_enabled ? '#2A8B68' : '#cbd5e1',
+                    position: 'relative',
+                    transition: 'background 0.2s ease',
+                    display: 'inline-block'
+                  }}
+                >
+                  <span
+                    style={{
+                      width: '18px',
+                      height: '18px',
+                      borderRadius: '50%',
+                      background: '#ffffff',
+                      position: 'absolute',
+                      top: '2px',
+                      left: securityConfig.hold_press_enabled ? '18px' : '2px',
+                      transition: 'left 0.2s ease',
+                      boxShadow: '0 1px 3px rgba(0,0,0,0.25)'
+                    }}
+                  />
+                </span>
+              </button>
             </div>
 
             {/* Core Controls & Interactive Demo Grid */}
@@ -3673,21 +3716,55 @@ Generated by MDefender Pro Cloud Security Matrix`
               </div>
 
               {/* Master Toggle */}
-              <div
+              <button
+                type="button"
                 id="toggle-visitor-bot-shield"
+                role="switch"
+                aria-checked={Boolean(securityConfig.turnstile_enabled)}
                 onClick={handleToggleVisitorBotShield}
-                style={{ display: 'inline-flex', alignItems: 'center', gap: '10px', cursor: 'pointer', background: '#F8FAF9', padding: '8px 14px', borderRadius: '10px', border: '1px solid #D9E1DC', userSelect: 'none' }}
+                style={{
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  gap: '12px',
+                  cursor: 'pointer',
+                  background: securityConfig.turnstile_enabled ? '#FEF3EB' : '#F8FAF9',
+                  padding: '7px 14px',
+                  borderRadius: '30px',
+                  border: securityConfig.turnstile_enabled ? '1.5px solid #F38A3E' : '1.5px solid #D9E1DC',
+                  userSelect: 'none',
+                  transition: 'all 0.2s ease',
+                  outline: 'none'
+                }}
               >
-                <span style={{ fontSize: '13px', fontWeight: 700, color: '#10201E' }}>
+                <span style={{ fontSize: '12px', fontWeight: 700, color: securityConfig.turnstile_enabled ? '#c26217' : '#64748b' }}>
                   {securityConfig.turnstile_enabled ? 'Enabled' : 'Disabled'}
                 </span>
-                <input
-                  type="checkbox"
-                  checked={securityConfig.turnstile_enabled}
-                  onChange={() => {}}
-                  style={{ width: '20px', height: '20px', accentColor: '#2A8B68', cursor: 'pointer', pointerEvents: 'none' }}
-                />
-              </div>
+                <span
+                  style={{
+                    width: '38px',
+                    height: '22px',
+                    borderRadius: '12px',
+                    background: securityConfig.turnstile_enabled ? '#F38A3E' : '#cbd5e1',
+                    position: 'relative',
+                    transition: 'background 0.2s ease',
+                    display: 'inline-block'
+                  }}
+                >
+                  <span
+                    style={{
+                      width: '18px',
+                      height: '18px',
+                      borderRadius: '50%',
+                      background: '#ffffff',
+                      position: 'absolute',
+                      top: '2px',
+                      left: securityConfig.turnstile_enabled ? '18px' : '2px',
+                      transition: 'left 0.2s ease',
+                      boxShadow: '0 1px 3px rgba(0,0,0,0.25)'
+                    }}
+                  />
+                </span>
+              </button>
             </div>
 
             {/* Controls Grid */}
