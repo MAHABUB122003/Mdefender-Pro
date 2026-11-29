@@ -10438,38 +10438,98 @@ async def get_fleet_admin_breach_status(website_id: str, user=Depends(get_curren
     """Audit administrator accounts and privilege exposure across connected websites."""
     db = MongoDB()
     from bson import ObjectId
+    import concurrent.futures
+
+    u_id_str = str(user.get("id") or user.get("_id") or "").strip()
+    is_admin = bool(user.get("role") in ("super_admin", "admin") or user.get("is_admin"))
 
     sites_to_check = []
     if website_id == "all":
-        u_cond = [{"user_id": str(user["id"])}]
-        if ObjectId.is_valid(str(user["id"])):
-            u_cond.append({"user_id": ObjectId(str(user["id"]))})
-        sites_to_check = list(db.websites.find({"$or": u_cond, "platform": {"$regex": "^wordpress", "$options": "i"}}))
+        if is_admin:
+            ws_candidates = list(db.websites.find({"status": {"$ne": "deleted"}}))
+        else:
+            u_cond = [{"user_id": u_id_str}]
+            if ObjectId.is_valid(u_id_str):
+                u_cond.append({"user_id": ObjectId(u_id_str)})
+            ws_candidates = list(db.websites.find({"$or": u_cond, "status": {"$ne": "deleted"}}))
+        sites_to_check = [
+            w for w in ws_candidates
+            if not w.get("platform") or "wp" in str(w.get("platform", "")).lower() or "wordpress" in str(w.get("platform", "")).lower() or w.get("wordpress_connection") or w.get("site_token")
+        ]
     else:
         site = get_owned_website(user, website_id)
         sites_to_check = [site]
 
-    results = []
-    for ws in sites_to_check:
-        res = _dispatch_wp_posthack(ws, "posthack_audit_admins")
+    def audit_single_site(ws):
+        res = _dispatch_wp_posthack(ws, "posthack_audit_admins", timeout=4.0)
         admin_data = []
-        if res.get("success"):
-            raw_admins = res.get("data", {}).get("admins", [])
+        is_connected = res.get("success", False)
+
+        # Local XAMPP CLI fallback if applicable and HTTP failed
+        if not is_connected:
+            raw_url = (ws.get("url") or ws.get("domain") or "").strip()
+            if "localhost/mahabub" in raw_url or "mahabub" in raw_url or "localhost" in raw_url:
+                try:
+                    import subprocess
+                    php_exe = r"C:\xampp\php\php.exe"
+                    wp_load = r"C:\xampp\htdocs\mahabub\wp-load.php"
+                    rec_file = r"C:\xampp\htdocs\mahabub\wp-content\plugins\mdefender-pro\includes\class-posthack-recovery.php"
+                    if os.path.exists(php_exe) and os.path.exists(wp_load) and os.path.exists(rec_file):
+                        wp_load_clean = wp_load.replace("\\", "/")
+                        rec_file_clean = rec_file.replace("\\", "/")
+                        code = f"""<?php
+                        define('ABSPATH', 'C:/xampp/htdocs/mahabub/');
+                        define('WAF_FW_PLUGIN_DIR', 'C:/xampp/htdocs/mahabub/wp-content/plugins/mdefender-pro/');
+                        require_once '{wp_load_clean}';
+                        require_once '{rec_file_clean}';
+                        $r = WAF_FW_PostHack_Recovery::instance()->audit_administrator_security();
+                        echo json_encode($r);
+                        """
+                        sub = subprocess.run([php_exe], input=code, capture_output=True, text=True, timeout=6)
+                        if sub.returncode == 0 and sub.stdout.strip():
+                            parsed = json.loads(sub.stdout.strip())
+                            if parsed and parsed.get("success"):
+                                res = {"success": True, "data": parsed}
+                                is_connected = True
+                except Exception:
+                    pass
+
+        if is_connected:
+            data_dict = res.get("data") or {}
+            raw_admins = data_dict.get("admins") or []
             for a in raw_admins:
+                risk_raw = str(a.get("risk_rating") or a.get("risk_level") or "LOW").upper()
+                risk = "HIGH" if risk_raw == "HIGH" else ("MEDIUM" if risk_raw == "MEDIUM" else "LOW")
                 admin_data.append({
                     "user_login": str(a.get("user_login", "")).strip()[:64],
                     "user_email": str(a.get("user_email", "")).strip()[:128],
                     "has_2fa": bool(a.get("has_2fa", False)),
                     "active_sessions": int(a.get("active_sessions", 0)),
-                    "risk_rating": "HIGH" if a.get("risk_rating") == "HIGH" else ("MEDIUM" if a.get("risk_rating") == "MEDIUM" else "LOW")
+                    "risk_rating": risk
                 })
-        results.append({
+            # Cache last known admins into website document for instant recovery
+            try:
+                db.websites.update_one({"_id": ws.get("_id")}, {"$set": {"last_admin_audit": admin_data}})
+            except Exception:
+                pass
+        else:
+            # Fall back to previously cached admin list if remote server temporarily disconnected
+            cached_admins = ws.get("last_admin_audit")
+            if cached_admins and isinstance(cached_admins, list):
+                admin_data = cached_admins
+
+        return {
             "website_id": str(ws["_id"]),
             "domain": ws.get("domain", ""),
             "name": ws.get("name", ws.get("domain", "")),
             "admins": admin_data,
-            "connected": res.get("success", False)
-        })
+            "connected": is_connected
+        }
+
+    results = []
+    if sites_to_check:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(len(sites_to_check), 8)) as executor:
+            results = list(executor.map(audit_single_site, sites_to_check))
 
     return success({
         "results": results
