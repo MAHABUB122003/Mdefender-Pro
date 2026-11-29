@@ -468,14 +468,9 @@ export default function UserDashboard() {
   }
 
   return (
-    <div className="mdf-ud mdf-ud-fadein">
+    <div className="mdf-ud">
       <style>{`
         .mdf-ud { display: flex; flex-direction: column; gap: 14px; max-width: 1680px; margin: 0 auto; width: 100%; }
-        .mdf-ud-fadein { animation: mdf-fadein 0.25s ease-out; }
-        @keyframes mdf-fadein {
-          from { opacity: 0.6; }
-          to { opacity: 1; }
-        }
         .mdf-ud-select {
           height: 36px; min-width: 190px; border: 1px solid var(--md-line-strong, #cfd5cb);
           border-radius: 8px; background: var(--md-surface, #fff); color: var(--md-ink, #10201e);

@@ -106,7 +106,8 @@ export default function BulkActivity() {
   const [toastMsg, setToastMsg] = useState(null)
   const cachedLogs = userStore.get('fleet_activity_logs')
   const [logs, setLogs] = useState(Array.isArray(cachedLogs) ? cachedLogs : [])
-  const [loading, setLoading] = useState(!(Array.isArray(cachedLogs) && cachedLogs.length > 0))
+  const [hasLoaded, setHasLoaded] = useState(() => Array.isArray(cachedLogs))
+  const [loading, setLoading] = useState(false)
   const [showClearModal, setShowClearModal] = useState(false)
   const [clearing, setClearing] = useState(false)
 
@@ -116,7 +117,9 @@ export default function BulkActivity() {
   }
 
   const fetchActivityLogs = async (showNotification = false) => {
-    setLoading(true)
+    if (!hasLoaded && logs.length === 0) {
+      setLoading(true)
+    }
     try {
       const params = { limit: 150 }
       if (filterType !== 'all') {
@@ -133,6 +136,7 @@ export default function BulkActivity() {
         freshLogs = res.logs
       }
       setLogs(freshLogs)
+      setHasLoaded(true)
       if (filterType === 'all' && (!selectedSiteId || selectedSiteId === 'all')) {
         try {
           userStore.set('fleet_activity_logs', freshLogs)

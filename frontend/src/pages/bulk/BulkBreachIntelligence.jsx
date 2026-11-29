@@ -46,9 +46,22 @@ export default function BulkBreachIntelligence() {
   const [checkingPassword, setCheckingPassword] = useState(false)
   const [passwordResult, setPasswordResult] = useState(null)
 
-  // Fleet Admin Audit State
+  // Initial cache hydration from localStorage for 0ms instant display
+  const getInitialAdminCache = () => {
+    try {
+      const site = typeof localStorage !== 'undefined'
+        ? (localStorage.getItem('mdf_bulk_selected_site') || localStorage.getItem('mdefender_selected_site') || 'all')
+        : 'all'
+      const raw = localStorage.getItem(`mdf_breach_admins_${site}`)
+      if (raw) return JSON.parse(raw)
+    } catch {}
+    return null
+  }
+
+  const initialAdminsCached = getInitialAdminCache()
+  const [hasLoadedAdmins, setHasLoadedAdmins] = useState(() => !!initialAdminsCached)
   const [loadingAdmins, setLoadingAdmins] = useState(false)
-  const [fleetAdmins, setFleetAdmins] = useState([])
+  const [fleetAdmins, setFleetAdmins] = useState(() => initialAdminsCached || [])
   const [resettingUser, setResettingUser] = useState(null)
 
   // Global Breaches Directory State
@@ -89,22 +102,28 @@ export default function BulkBreachIntelligence() {
     }
   }
 
-  // Load Administrator Security Audit from Connected Sites
-  const loadFleetAdmins = useCallback(async () => {
+  // Load Administrator Security Audit from Connected Sites (silent background sync if cached)
+  const loadFleetAdmins = useCallback(async (manual = false) => {
     if (!targetSiteId && !isAllTarget) return
-    setLoadingAdmins(true)
+    if (manual || (!hasLoadedAdmins && fleetAdmins.length === 0)) {
+      setLoadingAdmins(true)
+    }
     try {
       const siteParam = isAllTarget ? 'all' : targetSiteId
       const res = await api.getFleetAdminBreachStatus(siteParam)
       const results = res?.data?.results || []
       setFleetAdmins(results)
+      setHasLoadedAdmins(true)
+      try {
+        localStorage.setItem(`mdf_breach_admins_${siteParam}`, JSON.stringify(results))
+      } catch {}
     } catch (err) {
       console.error('Failed to load fleet admin breach audit:', err)
-      setFleetAdmins([])
+      if (!initialAdminsCached) setFleetAdmins([])
     } finally {
       setLoadingAdmins(false)
     }
-  }, [targetSiteId, isAllTarget])
+  }, [targetSiteId, isAllTarget, hasLoadedAdmins, fleetAdmins.length, initialAdminsCached])
 
   // Load Global Breaches Feed
   const loadBreaches = useCallback(async (query = '') => {
@@ -877,7 +896,7 @@ export default function BulkBreachIntelligence() {
             </div>
             <button
               type="button"
-              onClick={loadFleetAdmins}
+              onClick={() => loadFleetAdmins(true)}
               disabled={loadingAdmins}
               style={{
                 display: 'flex',
@@ -898,7 +917,7 @@ export default function BulkBreachIntelligence() {
             </button>
           </div>
 
-          {loadingAdmins ? (
+          {loadingAdmins && !hasLoadedAdmins && fleetAdmins.length === 0 ? (
             <div style={{ textAlign: 'center', padding: '40px 0', color: '#64748B' }}>
               <RefreshCw size={24} className="waf-spin" style={{ margin: '0 auto 8px', color: '#0D9488' }} />
               <p style={{ margin: 0, fontSize: '13px' }}>Querying WordPress administrator accounts...</p>

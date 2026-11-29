@@ -129,9 +129,22 @@ export default function UserReports() {
   const [scopeSiteId, setScopeSiteId] = useState('all')
   const [period, setPeriod] = useState('30d')
 
-  const [report, setReport] = useState(null)
+  // Initial cache hydration from localStorage for 0ms instant display
+  const getInitialReportCache = () => {
+    try {
+      const site = typeof localStorage !== 'undefined'
+        ? (localStorage.getItem('mdf_bulk_selected_site') || localStorage.getItem('mdefender_selected_site') || 'all')
+        : 'all'
+      const raw = localStorage.getItem(`mdf_rep_${site}_30d`)
+      if (raw) return JSON.parse(raw)
+    } catch {}
+    return null
+  }
+
+  const initialReportCached = getInitialReportCache()
+  const [report, setReport] = useState(initialReportCached)
   const [knownSites, setKnownSites] = useState([])
-  const [loadingReport, setLoadingReport] = useState(true)
+  const [loadingReport, setLoadingReport] = useState(!initialReportCached)
   const [reportError, setReportError] = useState('')
 
   const [verdictFilter, setVerdictFilter] = useState('all')
@@ -158,14 +171,29 @@ export default function UserReports() {
   }, [])
 
   const fetchReport = useCallback(
-    async (targetSite = scopeSiteId, targetPeriod = period) => {
-      setLoadingReport(true)
+    async (targetSite = scopeSiteId, targetPeriod = period, force = false) => {
+      const cacheKey = `mdf_rep_${targetSite}_${targetPeriod}`
+      let cached = null
+      try {
+        const raw = typeof localStorage !== 'undefined' ? localStorage.getItem(cacheKey) : null
+        if (raw) cached = JSON.parse(raw)
+      } catch {}
+
+      if (cached && !force) {
+        setReport(cached)
+        setLoadingReport(false)
+      } else {
+        setLoadingReport(true)
+      }
       setReportError('')
       try {
         const res = await api.generateExecutiveReport(targetSite, targetPeriod)
         if (res?.success && res?.data?.report) {
           const rep = res.data.report
           setReport(rep)
+          try {
+            localStorage.setItem(cacheKey, JSON.stringify(rep))
+          } catch {}
           if (targetSite === 'all' && Array.isArray(rep.websites)) {
             setKnownSites(
               rep.websites.map((w) => ({
@@ -179,10 +207,10 @@ export default function UserReports() {
             setSchedForm((prev) => (prev.recipients ? prev : { ...prev, recipients: rep.organization.email }))
           }
         } else {
-          setReportError(res?.message || res?.detail || 'Failed to compile executive report.')
+          if (!cached) setReportError(res?.message || res?.detail || 'Failed to compile executive report.')
         }
       } catch (err) {
-        setReportError(err?.message || 'Unable to load cached fleet telemetry.')
+        if (!cached) setReportError(err?.message || 'Unable to load cached fleet telemetry.')
       } finally {
         setLoadingReport(false)
       }
@@ -667,7 +695,7 @@ export default function UserReports() {
 
               <button
                 type="button"
-                onClick={() => fetchReport(scopeSiteId, period)}
+                onClick={() => fetchReport(scopeSiteId, period, true)}
                 disabled={loadingReport}
                 style={{
                   display: 'inline-flex',

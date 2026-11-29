@@ -88,7 +88,17 @@ export default function UserAlerts() {
   const storedUserEmail = (typeof localStorage !== 'undefined' ? localStorage.getItem('mdefender_user_email') : '') || ''
   const initialEmail = cachedUser.email || storedUserEmail || ''
 
-  const [loading, setLoading] = useState(true)
+  // Initial cache hydration from localStorage for 0ms instant display
+  const getInitialAlertCache = () => {
+    try {
+      const raw = typeof localStorage !== 'undefined' ? localStorage.getItem('mdf_alerts_cache') : null
+      if (raw) return JSON.parse(raw)
+    } catch {}
+    return null
+  }
+
+  const initialAlertsCached = getInitialAlertCache()
+  const [loading, setLoading] = useState(!initialAlertsCached)
   const [emailSettings, setEmailSettings] = useState({
     emailEnabled: true,
     primaryEmail: initialEmail,
@@ -114,8 +124,8 @@ export default function UserAlerts() {
     POLICY_DEFINITIONS.map(p => ({ ...p, enabled: true }))
   )
 
-  const [recentDispatches, setRecentDispatches] = useState([])
-  const [unreadCount, setUnreadCount] = useState(0)
+  const [recentDispatches, setRecentDispatches] = useState(() => initialAlertsCached?.dispatches || [])
+  const [unreadCount, setUnreadCount] = useState(() => initialAlertsCached?.unread || 0)
   const [feedFilter, setFeedFilter] = useState('all') // 'all' | 'unread' | 'critical' | 'lifecycle'
   const [toastMsg, setToastMsg] = useState(null)
   const [showClearConfirm, setShowClearConfirm] = useState(false)
@@ -181,6 +191,12 @@ export default function UserAlerts() {
           details: n.message
         }))
         setRecentDispatches(list)
+        try {
+          localStorage.setItem('mdf_alerts_cache', JSON.stringify({
+            dispatches: list,
+            unread: Number(notifPayload.unread || 0)
+          }))
+        } catch {}
       }
     } catch (err) {
       console.error('Failed to load alert settings:', err)
