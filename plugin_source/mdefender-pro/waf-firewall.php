@@ -3947,10 +3947,6 @@ function waf_fw_handle_cloud_sso_login() {
             $admin_user = $found;
         }
     }
-        if ($found && in_array('administrator', (array)$found->roles, true)) {
-            $admin_user = $found;
-        }
-    }
 
     if (!$admin_user) {
         $admins = get_users(['role' => 'administrator', 'number' => 1, 'orderby' => 'ID', 'order' => 'ASC']);
@@ -5423,7 +5419,6 @@ function waf_fw_analyze_request() {
             }
         }, 35);
     }
-}
 }
 }
 // Hook early at plugins_loaded priority 1 and keep init priority 1 as fallback
