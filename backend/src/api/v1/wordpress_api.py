@@ -2065,6 +2065,11 @@ async def generate_wordpress_sso_token(website_id: str, user=Depends(get_current
         user_id=uid_str
     )
     if not is_licensed:
+        user_lic = LicenseSlotService(db).resolve_user_license_state(user)
+        if user_lic.get("is_trial_active") or user_lic.get("is_paid") or user.get("role") in ("admin", "super_admin"):
+            LicenseSlotService(db).assign_slot(uid_str, website_id)
+            is_licensed = True
+    if not is_licensed:
         raise HTTPException(
             status_code=403,
             detail="1-Click WP-Admin SSO requires an active license slot for this website. Please assign a slot from the dashboard."
@@ -2080,10 +2085,15 @@ async def generate_wordpress_sso_token(website_id: str, user=Depends(get_current
     parsed_target = urllib.parse.urlparse(site_url)
     clean_host = (parsed_target.hostname or raw_domain.split("/")[0]).strip()
     clean_host = re.sub(r"^www\.", "", clean_host, flags=re.IGNORECASE).strip()
+    path_part = parsed_target.path.strip("/")
+    if path_part and clean_host in ("localhost", "127.0.0.1"):
+        domain_for_payload = f"{clean_host}/{path_part}"
+    else:
+        domain_for_payload = clean_host
 
-    # 2. Resolve secret token (prefer shared api_key which WordPress stores)
+    # 2. Resolve secret token (prefer shared site_token / user api_key which WordPress stores)
     conn = website.get("wordpress_connection", {})
-    site_token = conn.get("api_key") or website.get("api_key") or (user.get("api_key") if user else None) or conn.get("raw_site_token") or website.get("site_token") or ""
+    site_token = conn.get("raw_site_token") or website.get("site_token") or user.get("api_key") or conn.get("api_key") or website.get("api_key") or ""
 
     if not site_token:
         wp_site = db.wordpress_sites.find_one({"$or": [{"website_id": website_id}, {"domain": clean_host}]})
@@ -2105,7 +2115,7 @@ async def generate_wordpress_sso_token(website_id: str, user=Depends(get_current
     nonce = secrets.token_hex(16)
     user_email = user.get("email") or user.get("username") or "admin"
 
-    payload = f"{website_id}:{clean_host}:{user_email}:{ts}:{nonce}"
+    payload = f"{website_id}:{domain_for_payload}:{user_email}:{ts}:{nonce}"
     sig = hmac.new(site_token.encode("utf-8"), payload.encode("utf-8"), hashlib.sha256).hexdigest()
 
     clean_target = site_url.rstrip("/")

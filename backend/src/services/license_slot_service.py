@@ -231,8 +231,8 @@ class LicenseSlotService:
                 plan_defaults = {"go": 5, "pro": 10, "enterprise": 50, "premium": 10, "ultra": 9999}
                 purchased_slots = plan_defaults.get(plan, 1)
             elif is_trial_active:
-                # During free enterprise trial, 1 primary website slot is granted by default
-                purchased_slots = int(user_doc.get("purchased_slots") or user_doc.get("website_limit") or 1)
+                # During free enterprise trial, provide generous fleet slots (default: 25) so users can test full multi-site management
+                purchased_slots = int(user_doc.get("purchased_slots") or user_doc.get("website_limit") or 25)
             else:
                 purchased_slots = 0
 

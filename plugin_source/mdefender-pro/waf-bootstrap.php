@@ -70,6 +70,7 @@ if (strpos($req_uri_raw, '/wp-admin/') !== false) {
 }
 
 // Fast-path client IP extraction
+if (!function_exists('mdefender_get_fast_client_ip')) {
 function mdefender_get_fast_client_ip() {
     $remote_addr = trim((string) ($_SERVER['REMOTE_ADDR'] ?? ''));
     if (!filter_var($remote_addr, FILTER_VALIDATE_IP)) {
@@ -115,6 +116,7 @@ function mdefender_get_fast_client_ip() {
     }
 
     return $remote_addr;
+}
 }
 
 // Locate fast cache file

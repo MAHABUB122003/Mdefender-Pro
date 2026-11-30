@@ -3889,7 +3889,8 @@ function waf_fw_handle_cloud_sso_login() {
     $candidate_secrets = array_filter(array_map('trim', [
         strval(get_option('waf_fw_site_token', '')),
         strval(get_option('waf_fw_api_key', '')),
-        strval(get_option('waf_fw_ml_api_key', ''))
+        strval(get_option('waf_fw_ml_api_key', '')),
+        strval(get_option('waf_fw_site_api_key', ''))
     ]));
 
     $domain_candidates = array_unique(array_filter([
@@ -3903,19 +3904,28 @@ function waf_fw_handle_cloud_sso_login() {
     $email_candidates = array_unique(array_filter([
         $email,
         strtolower($email),
-        sanitize_email($_GET['email'] ?? '')
+        sanitize_email($_GET['email'] ?? ''),
+        urldecode(strval($_GET['email'] ?? ''))
+    ]));
+
+    $sid_candidates = array_unique(array_filter([
+        $sid,
+        strval(get_option('waf_fw_website_id', '')),
+        ''
     ]));
 
     $verified = false;
     foreach ($candidate_secrets as $secret) {
         if (empty($secret) || strlen($secret) < 16) continue;
 
-        foreach ($domain_candidates as $dom) {
-            foreach ($email_candidates as $em) {
-                $payload = "{$sid}:{$dom}:{$em}:{$ts}:{$nonce}";
-                if (hash_equals(hash_hmac('sha256', $payload, $secret), $token)) {
-                    $verified = true;
-                    break 3;
+        foreach ($sid_candidates as $s_id) {
+            foreach ($domain_candidates as $dom) {
+                foreach ($email_candidates as $em) {
+                    $payload = "{$s_id}:{$dom}:{$em}:{$ts}:{$nonce}";
+                    if (hash_equals(hash_hmac('sha256', $payload, $secret), $token)) {
+                        $verified = true;
+                        break 4;
+                    }
                 }
             }
         }
@@ -3932,7 +3942,11 @@ function waf_fw_handle_cloud_sso_login() {
     // 5. Locate an active Administrator User
     $admin_user = null;
     if (!empty($email)) {
-        $found = get_user_by('email', $email);
+        $found = get_user_by('email', $email) ?: get_user_by('login', $email);
+        if ($found && in_array('administrator', (array)$found->roles, true)) {
+            $admin_user = $found;
+        }
+    }
         if ($found && in_array('administrator', (array)$found->roles, true)) {
             $admin_user = $found;
         }
@@ -4988,6 +5002,7 @@ add_action('waf_fw_cloud_heartbeat', 'waf_fw_cloud_heartbeat');
  * Increment the local cloud-stat counters used by the heartbeat. Called by
  * the WAF engine when a request is blocked or allowed.
  */
+if (!function_exists('waf_fw_bump_stat')) {
 function waf_fw_bump_stat($which, $amount = 1) {
     static $stats_buffer = ['blocked' => 0, 'allowed' => 0];
     static $registered = false;
@@ -5017,15 +5032,19 @@ function waf_fw_bump_stat($which, $amount = 1) {
         }, 30);
     }
 }
+}
 
+if (!function_exists('waf_fw_init')) {
 function waf_fw_init() {
     // Boot all modular security engines via Service Container with Circuit Breaker isolation
     $container = WAF_FW_Service_Container::instance();
     WAF_FW_Engine_Registry::register_all($container);
     $container->boot();
 }
+}
 add_action('plugins_loaded', 'waf_fw_init');
 
+if (!function_exists('waf_fw_maybe_redirect_setup')) {
 function waf_fw_maybe_redirect_setup() {
     if (get_option('waf_fw_do_setup_redirect', 'no') !== 'yes') return;
     delete_option('waf_fw_do_setup_redirect');
@@ -5033,6 +5052,7 @@ function waf_fw_maybe_redirect_setup() {
         wp_safe_redirect(admin_url('admin.php?page=waf-firewall&waf_setup=1'));
         exit;
     }
+}
 }
 add_action('admin_init', 'waf_fw_maybe_redirect_setup');
 
@@ -5042,13 +5062,7 @@ add_filter('plugin_action_links_' . plugin_basename(WAF_FW_MAIN_FILE), function 
     return $links;
 });
 
-if (!function_exists('waf_fw_bump_stat')) {
-    function waf_fw_bump_stat($which, $amount = 1) {
-        $key = $which === 'blocked' ? 'waf_fw_stats_blocked' : 'waf_fw_stats_allowed';
-        update_option($key, (int) get_option($key, 0) + (int) $amount);
-    }
-}
-
+if (!function_exists('waf_fw_analyze_request')) {
 function waf_fw_analyze_request() {
     if (php_sapi_name() === 'cli' || (defined('WP_CLI') && WP_CLI)) return;
     if (get_option('waf_fw_protection_enabled', 'yes') !== 'yes') return;
@@ -5410,10 +5424,13 @@ function waf_fw_analyze_request() {
         }, 35);
     }
 }
+}
+}
 // Hook early at plugins_loaded priority 1 and keep init priority 1 as fallback
 add_action('plugins_loaded', 'waf_fw_analyze_request', 1);
 add_action('init', 'waf_fw_analyze_request', 1);
 
+if (!function_exists('waf_fw_analyze_rest_request')) {
 function waf_fw_analyze_rest_request() {
     if (!waf_fw_is_cloud_active()) return;
     if (!empty($GLOBALS['waf_fw_analyzed'])) return;
@@ -5483,6 +5500,7 @@ function waf_fw_analyze_rest_request() {
             }
         }, 35);
     }
+}
 }
 
 add_filter('rest_pre_dispatch', function ($result, $server, $request) {

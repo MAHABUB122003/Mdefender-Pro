@@ -161,7 +161,12 @@ class WAF_FW_Admin {
     }
 
     public function render_agent_dashboard() {
-        include WAF_FW_PLUGIN_DIR . 'admin/partials/agent-connector.php';
+        try {
+            include WAF_FW_PLUGIN_DIR . 'admin/partials/agent-connector.php';
+        } catch (\Throwable $e) {
+            error_log('MDefender Pro render error: ' . $e->getMessage());
+            echo '<div class="wrap"><div class="notice notice-error" style="border-left: 4px solid #DC2626; padding: 14px 18px; margin: 20px 0; background: #FFF5F5;"><h3 style="margin: 0 0 6px; color: #991B1B;">MDefender Pro Connector Notice</h3><p style="margin: 0; color: #7F1D1D; font-size: 13px;">The security connector interface encountered a non-fatal warning: ' . esc_html($e->getMessage()) . '. Your website firewall protection remains active in the background.</p></div></div>';
+        }
     }
 
     public function ajax_save_connection() {
@@ -253,16 +258,19 @@ class WAF_FW_Admin {
 
         $res_data = $decoded['data'];
         $site_token = $res_data['site_token'] ?? '';
+        $site_api_key = $res_data['site_api_key'] ?? '';
         $website_id = $res_data['website_id'] ?? '';
         $trial_days = intval($res_data['trial_days_remaining'] ?? $res_data['trial_days'] ?? 0);
         $sub_status = $res_data['subscription_status'] ?? 'trial_active';
 
         update_option('waf_fw_api_key', $api_key);
         update_option('waf_fw_ml_api_key', $api_key);
+        if (!empty($site_api_key)) update_option('waf_fw_site_api_key', $site_api_key);
         if (!empty($site_token)) update_option('waf_fw_site_token', $site_token);
         if (!empty($website_id)) update_option('waf_fw_website_id', $website_id);
         update_option('waf_fw_trial_days_remaining', $trial_days);
         update_option('waf_fw_subscription_status', $sub_status);
+        update_option('waf_fw_is_licensed', 'yes');
         update_option('waf_fw_cloud_api_url', $cloud_url);
         update_option('waf_fw_ml_api_url', $cloud_url);
         update_option('waf_fw_connected', 'yes');

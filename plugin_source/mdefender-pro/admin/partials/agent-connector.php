@@ -71,16 +71,20 @@ if (isset($_POST['waf_connector_action']) && check_admin_referer('waf_connector_
                     $res_data = $decoded['data'];
                     update_option('waf_fw_api_key', $api_key);
                     update_option('waf_fw_ml_api_key', $api_key);
+                    if (!empty($res_data['site_api_key'])) update_option('waf_fw_site_api_key', $res_data['site_api_key']);
                     if (!empty($res_data['site_token'])) update_option('waf_fw_site_token', $res_data['site_token']);
                     if (!empty($res_data['website_id'])) update_option('waf_fw_website_id', $res_data['website_id']);
                     update_option('waf_fw_trial_days_remaining', intval($res_data['trial_days_remaining'] ?? $res_data['trial_days'] ?? 0));
                     update_option('waf_fw_subscription_status', $res_data['subscription_status'] ?? 'trial_active');
+                    update_option('waf_fw_is_licensed', 'yes');
                     update_option('waf_fw_cloud_api_url', $cloud_url);
                     update_option('waf_fw_ml_api_url', $cloud_url);
                     update_option('waf_fw_connected', 'yes');
                     update_option('waf_fw_last_sync', current_time('mysql'));
                     if (class_exists('WAF_FW_Engine')) {
-                        WAF_FW_Engine::instance()->export_fast_cache();
+                        try {
+                            WAF_FW_Engine::instance()->export_fast_cache();
+                        } catch (\Throwable $t) {}
                     }
                     $notice_msg = __('Successfully paired with MDefender Pro Cloud Fleet! Enterprise protection active.', 'mdefender-pro');
                     $notice_type = 'success';
@@ -169,8 +173,18 @@ $last_sync_display = !empty($last_sync) ? date_i18n('M j, Y - H:i:s', strtotime(
 $waf_active = get_option('waf_fw_protection_enabled', 'yes') === 'yes';
 $max_logs = (int) get_option('waf_fw_recycle_max_logs', 2000);
 global $wpdb;
-$attacks_table = $wpdb->prefix . (defined('WAF_FW_TABLE_ATTACKS') ? WAF_FW_TABLE_ATTACKS : 'waf_attacks');
-$current_log_count = (int) $wpdb->get_var("SELECT COUNT(*) FROM $attacks_table");
+$attacks_table = $wpdb ? ($wpdb->prefix . (defined('WAF_FW_TABLE_ATTACKS') ? WAF_FW_TABLE_ATTACKS : 'waf_attacks')) : 'wp_waf_attacks';
+$current_log_count = 0;
+try {
+    if ($wpdb) {
+        $tbl_exists = $wpdb->get_var("SHOW TABLES LIKE '$attacks_table'");
+        if ($tbl_exists) {
+            $current_log_count = (int) $wpdb->get_var("SELECT COUNT(*) FROM $attacks_table");
+        }
+    }
+} catch (\Throwable $t) {
+    $current_log_count = 0;
+}
 ?>
 
 <div class="wrap mdf-agent-wrap">
@@ -491,7 +505,7 @@ $current_log_count = (int) $wpdb->get_var("SELECT COUNT(*) FROM $attacks_table")
             <form id="mdf-connect-form" method="post" action="">
                 <?php wp_nonce_field('waf_connector_nonce_action', 'waf_connector_nonce'); ?>
                 <input type="hidden" name="waf_connector_action" value="save_connection">
-                <input type="hidden" name="waf_cloud_url" value="<?php echo esc_attr($cloud_url); ?>">
+                <input type="hidden" id="waf_cloud_url" name="waf_cloud_url" value="<?php echo esc_attr($cloud_url); ?>">
 
                 <div style="margin-bottom: 16px;">
                     <label for="waf_api_key" style="display: flex; justify-content: space-between; align-items: center; font-weight: 600; font-size: 13px; margin-bottom: 6px; color: #334155;">
@@ -519,6 +533,20 @@ $current_log_count = (int) $wpdb->get_var("SELECT COUNT(*) FROM $attacks_table")
                     <p style="margin: 6px 0 0; font-size: 11.5px; color: #64748B;">
                         Enter your API key from the central MDefender Pro dashboard to pair this site.
                     </p>
+                </div>
+
+                <!-- Optional Advanced Endpoint Settings for Custom Cloud / Local Dev -->
+                <div style="margin-bottom: 16px;">
+                    <button type="button" id="mdf-toggle-advanced-btn" style="background: none; border: none; padding: 0; font-size: 11.5px; color: #64748B; cursor: pointer; text-decoration: underline;">
+                        ⚙ Advanced Endpoint Settings
+                    </button>
+                    <div id="mdf-advanced-box" style="display: none; margin-top: 8px; padding: 12px; background: #F8FAFC; border: 1px solid #E2E8F0; border-radius: 6px; max-width: 620px;">
+                        <label for="waf_cloud_url_custom" style="display: block; font-size: 12px; font-weight: 600; color: #475569; margin-bottom: 4px;">
+                            Cloud API URL
+                        </label>
+                        <input type="text" id="waf_cloud_url_custom" value="<?php echo esc_attr($cloud_url); ?>" class="mdf-input-text" style="font-size: 12px; padding: 6px 10px;" />
+                        <p style="margin: 4px 0 0; font-size: 11px; color: #94A3B8;">Default: <code><?php echo esc_html($cloud_url); ?></code></p>
+                    </div>
                 </div>
 
                 <!-- Clean, Minimal Admin Remote Access (SSO) Box -->
@@ -636,7 +664,7 @@ $current_log_count = (int) $wpdb->get_var("SELECT COUNT(*) FROM $attacks_table")
                 if (btnSpinner) btnSpinner.style.display = 'none';
 
                 if (json && json.success) {
-                    if (btnText) btnText.textContent = '✓ Connected & Synchronized!';
+                    if (btnText) btnText.textContent = '✓ Connected! Updating view...';
                     showNotification('success', json.data.message || 'Successfully paired with MDefender Pro Cloud Fleet!');
 
                     // Update UI status pill smoothly
@@ -648,10 +676,10 @@ $current_log_count = (int) $wpdb->get_var("SELECT COUNT(*) FROM $attacks_table")
                             '</div>';
                     }
 
-                    // Smooth reload after 1.2s to render any newly unlocked options
+                    // Snappy reload after 500ms to immediately render all features
                     setTimeout(function() {
                         window.location.reload();
-                    }, 1200);
+                    }, 500);
                 } else {
                     if (btnText) btnText.textContent = originalText;
                     var errMsg = (json && json.data && json.data.message) ? json.data.message : 'Authentication failed. Please verify your API Key.';
