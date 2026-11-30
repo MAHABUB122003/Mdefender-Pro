@@ -10084,8 +10084,8 @@ def _dispatch_wp_posthack(ws: dict, action: str, extra_params: dict = None, time
                 pass
 
     # Local XAMPP PHP CLI fallback if applicable and HTTP failed
-    raw_target_url = (ws.get("url") or ws.get("domain") or "").strip()
-    if "localhost/mahabub" in raw_target_url or "mahabub" in raw_target_url or "localhost" in raw_target_url:
+    raw_target_url = (ws.get("url") or ws.get("domain") or "").strip().lower()
+    if "localhost/mahabub" in raw_target_url or "localhost" in raw_target_url or "127.0.0.1" in raw_target_url:
         try:
             import subprocess, os, json
             php_exe = r"C:\xampp\php\php.exe"

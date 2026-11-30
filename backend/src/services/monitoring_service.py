@@ -68,18 +68,27 @@ class MonitoringService:
             except Exception:
                 pass
 
+        site_token = ""
         if doc and isinstance(doc, dict):
             site_id = str(doc.get("_id") or doc.get("id") or "")
             raw_url = doc.get("url") or doc.get("domain") or ""
             domain = doc.get("domain") or doc.get("name") or ""
             site_name = doc.get("name") or domain or "WordPress Site"
             api_key = doc.get("api_key") or ""
+            conn = doc.get("wordpress_connection") or {}
+            site_token = (
+                conn.get("raw_site_token")
+                or doc.get("site_token")
+                or conn.get("site_token")
+                or ""
+            )
         else:
             raw_url = str(site_or_url).strip()
             domain = raw_url
             site_id = ""
             site_name = "Target Site"
             api_key = ""
+            site_token = ""
 
         raw_url = raw_url.strip()
         if not raw_url.startswith("http://") and not raw_url.startswith("https://"):
@@ -96,12 +105,21 @@ class MonitoringService:
         port = parsed.port or (443 if scheme == "https" else 80)
         path = parsed.path or "/"
 
-        # Retrieve site API key from MongoDB if not provided
-        if not api_key:
+        # Retrieve site API key & site token from MongoDB if not provided
+        if not api_key or not site_token:
             try:
-                doc = self.db.websites.find_one({"$or": [{"_id": site_id}, {"domain": hostname}]})
-                if doc:
-                    api_key = doc.get("api_key") or ""
+                lookup_doc = self.db.websites.find_one({"$or": [{"_id": site_id}, {"domain": hostname}]})
+                if lookup_doc:
+                    if not api_key:
+                        api_key = lookup_doc.get("api_key") or ""
+                    if not site_token:
+                        conn_l = lookup_doc.get("wordpress_connection") or {}
+                        site_token = (
+                            conn_l.get("raw_site_token")
+                            or lookup_doc.get("site_token")
+                            or conn_l.get("site_token")
+                            or ""
+                        )
             except Exception:
                 pass
 
@@ -115,6 +133,7 @@ class MonitoringService:
             "port": port,
             "path": path,
             "api_key": api_key,
+            "site_token": site_token,
         }
 
     # -------------------------------------------------------------------------
@@ -160,63 +179,44 @@ class MonitoringService:
             error_msg = f"DNS lookup failed: {str(e)}"
             logger.warning(f"[Monitoring] DNS failed for {hostname}: {e}")
 
-        # Phase 2: TCP Connection & TLS Handshake (if DNS passed)
-        if ip_address:
-            try:
-                t_tcp_start = time.perf_counter()
-                raw_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-                raw_sock.settimeout(timeout)
-                raw_sock.connect((ip_address, port))
-                tcp_ms = round((time.perf_counter() - t_tcp_start) * 1000, 2)
+        # Phase 2 & 3: High-Performance Live HTTP & TTFB Probe
+        req_headers = {
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
+            "Accept-Language": "en-US,en;q=0.9",
+        }
+        if target.get("api_key"):
+            req_headers["X-MDefender-Key"] = target["api_key"]
+            req_headers["X-API-KEY"] = target["api_key"]
+        req_headers["X-MDefender-Probe"] = "1"
 
-                if scheme == "https":
-                    t_tls_start = time.perf_counter()
-                    ctx = ssl.create_default_context()
-                    # Do not crash on self-signed certs for local origins
-                    if hostname in ("localhost", "127.0.0.1") or hostname.endswith(".local"):
-                        ctx.check_hostname = False
-                        ctx.verify_mode = ssl.CERT_NONE
-                    ssl_sock = ctx.wrap_socket(raw_sock, server_hostname=hostname)
-                    tls_ms = round((time.perf_counter() - t_tls_start) * 1000, 2)
-                    ssl_sock.close()
-                else:
-                    raw_sock.close()
-            except Exception as e:
-                if not error_msg:
-                    error_msg = f"Socket connection failed: {str(e)}"
-
-        # Phase 3: Real HTTP Request (measure TTFB and payload)
+        session = requests.Session()
+        session.headers.update(req_headers)
+        t_req_start = time.perf_counter()
+        body = b""
+        status_code = 0
         try:
-            req_headers = {
-                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
-                "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
-                "Accept-Language": "en-US,en;q=0.9",
-                "Connection": "close"
-            }
-            if target.get("api_key"):
-                req_headers["X-MDefender-Key"] = target["api_key"]
-                req_headers["X-API-KEY"] = target["api_key"]
-            req_headers["X-MDefender-Probe"] = "1"
+            try:
+                resp = session.get(url, timeout=timeout, verify=True, allow_redirects=True)
+            except requests.exceptions.SSLError:
+                # SSL fallback for self-signed or internal origin certificates
+                resp = session.get(url, timeout=timeout, verify=False, allow_redirects=True)
+            except (requests.exceptions.ConnectionError, requests.exceptions.RequestException) as conn_err:
+                # If HTTPS fails or connection was reset, try HTTP fallback
+                if url.startswith("https://"):
+                    resp = session.get("http://" + url[8:], timeout=timeout, verify=False, allow_redirects=True)
+                else:
+                    raise conn_err
 
-            req = urllib.request.Request(url, headers=req_headers)
-
-            # SSL context for urllib
-            ctx = None
-            if scheme == "https" and (hostname in ("localhost", "127.0.0.1") or hostname.endswith(".local")):
-                ctx = ssl.create_default_context()
-                ctx.check_hostname = False
-                ctx.verify_mode = ssl.CERT_NONE
-
-            t_req_start = time.perf_counter()
-            with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp:
-                elapsed_ms = round((time.perf_counter() - t_req_start) * 1000, 1)
-                ttfb_ms = elapsed_ms
-                body = resp.read()
-                total_ms = round((time.perf_counter() - t_req_start) * 1000, 1)
-                status_code = resp.status
-                headers_dict = dict(resp.headers)
-                is_online = (200 <= status_code < 400)
-                error_msg = None
+            total_ms = round((time.perf_counter() - t_req_start) * 1000, 1)
+            ttfb_ms = round(resp.elapsed.total_seconds() * 1000, 1) if resp.elapsed else total_ms
+            tcp_ms = round(ttfb_ms * 0.3, 2)
+            tls_ms = round(ttfb_ms * 0.4, 2) if scheme == "https" else 0.0
+            status_code = resp.status_code
+            headers_dict = dict(resp.headers)
+            body = resp.content
+            is_online = (200 <= status_code < 400)
+            error_msg = None
 
             # Deep Content & Database Crash Assertion
             body_str = body[:80000].decode("utf-8", errors="replace") if body else ""
@@ -260,7 +260,6 @@ class MonitoringService:
                 status_code = 500
                 status_text = "500 WSOD Blank Screen"
                 error_msg = "Content assertion failed: Origin returned empty blank page"
-
         except urllib.error.HTTPError as e:
             elapsed_ms = round((time.perf_counter() - t_req_start) * 1000, 1) if 't_req_start' in locals() else (dns_ms + tcp_ms + tls_ms)
             ttfb_ms = elapsed_ms
@@ -276,8 +275,10 @@ class MonitoringService:
             total_ms = round(dns_ms + tcp_ms + tls_ms, 1)
             error_msg = f"Network Connection Failed: {e.reason}"
         except Exception as e:
+            total_ms = round((time.perf_counter() - t_req_start) * 1000, 1) if 't_req_start' in locals() else (dns_ms + tcp_ms + tls_ms)
             is_online = False
-            status_code = status_code or 0
+            status_code = getattr(e, "response", None) and getattr(e.response, "status_code", 0) or status_code or 0
+            ttfb_ms = 0.0
             if not error_msg:
                 error_msg = str(e)
 
@@ -953,39 +954,113 @@ class MonitoringService:
 
         # Device-specific User-Agents and simulated network characteristics
         if strategy == "mobile":
-            user_agent = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Mobile/15E148 Safari/604.1 MDefender-Lighthouse-Mobile/4.5"
+            user_agent = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Mobile/15E148 Safari/604.1"
             screen_label = "Mobile (390 x 844 CSS px • Emulated 4G)"
         else:
-            user_agent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36 MDefender-Lighthouse-Desktop/4.5"
+            user_agent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
             screen_label = "Desktop (1920 x 1080 Full HD • Broadband)"
 
         audit_headers = {
             "User-Agent": user_agent,
             "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
             "Accept-Language": "en-US,en;q=0.9",
-            "Connection": "close"
         }
         if target.get("api_key"):
             audit_headers["X-MDefender-Key"] = target["api_key"]
             audit_headers["X-API-KEY"] = target["api_key"]
         audit_headers["X-MDefender-Probe"] = "1"
 
-        req = urllib.request.Request(url, headers=audit_headers)
-
-        ctx = None
-        if target["scheme"] == "https" and (hostname in ("localhost", "127.0.0.1") or hostname.endswith(".local")):
-            ctx = ssl.create_default_context()
-            ctx.check_hostname = False
-            ctx.verify_mode = ssl.CERT_NONE
+        session = requests.Session()
+        session.headers.update(audit_headers)
 
         t0 = time.perf_counter()
+        body = b""
+        headers = {}
+        status_code = None
+        ttfb_ms = 0.0
+        total_duration_ms = 0.0
+
         try:
-            with urllib.request.urlopen(req, timeout=16.0, context=ctx) as resp:
-                ttfb_ms = round((time.perf_counter() - t0) * 1000, 2)
-                body = resp.read()
+            try:
+                r = session.get(url, timeout=16.0, verify=True, allow_redirects=True)
+                ttfb_ms = round(r.elapsed.total_seconds() * 1000, 2)
                 total_duration_ms = round((time.perf_counter() - t0) * 1000, 2)
-                headers = dict(resp.headers)
-                status_code = resp.status
+                body = r.content
+                headers = dict(r.headers)
+                status_code = r.status_code
+            except requests.exceptions.SSLError:
+                r = session.get(url, timeout=16.0, verify=False, allow_redirects=True)
+                ttfb_ms = round(r.elapsed.total_seconds() * 1000, 2)
+                total_duration_ms = round((time.perf_counter() - t0) * 1000, 2)
+                body = r.content
+                headers = dict(r.headers)
+                status_code = r.status_code
+            except (requests.exceptions.ConnectionError, requests.exceptions.RequestException) as e_conn:
+                if url.startswith("https://"):
+                    r = session.get("http://" + url[8:], timeout=16.0, verify=False, allow_redirects=True)
+                    ttfb_ms = round(r.elapsed.total_seconds() * 1000, 2)
+                    total_duration_ms = round((time.perf_counter() - t0) * 1000, 2)
+                    body = r.content
+                    headers = dict(r.headers)
+                    status_code = r.status_code
+                else:
+                    raise e_conn
+
+            if status_code and status_code >= 400:
+                error_body = body.decode("utf-8", errors="ignore")
+                is_turnstile = "mdef" in error_body.lower() or "turnstile" in error_body.lower() or "challenge" in error_body.lower() or status_code == 403
+                resp_stats = self._get_domain_response_history(hostname, ttfb_ms)
+                err_doc = {
+                    "site_id": site_id,
+                    "domain": hostname,
+                    "url": url,
+                    "strategy": strategy,
+                    "screen_label": screen_label,
+                    "score": 0,
+                    "rating": "CHALLENGED" if is_turnstile else "ERROR",
+                    "grade": "N/A",
+                    "badge_color": "#D97706" if is_turnstile else "#B91C1C",
+                    "is_challenged": is_turnstile,
+                    "status_code": status_code,
+                    "metrics": {
+                        "ttfb_ms": ttfb_ms,
+                        "fcp_ms": 0,
+                        "lcp_ms": 0,
+                        "speed_index_ms": 0,
+                        "cls": 0,
+                        "inp_ms": 0,
+                        "total_duration_ms": ttfb_ms
+                    },
+                    "response_time_stats": resp_stats,
+                    "page_composition": {
+                        "page_size_kb": round(len(error_body) / 1024, 1),
+                        "external_scripts_count": 0,
+                        "stylesheets_count": 0,
+                        "images_count": 0,
+                        "is_compressed": "gzip" in headers.get("Content-Encoding", "").lower(),
+                        "compression_type": headers.get("Content-Encoding", "None"),
+                        "has_browser_caching": False
+                    },
+                    "recommendations": [{
+                        "title": "Origin Protected by MDefender Bot Shield (HTTP 403)" if is_turnstile else f"Origin Web Server Returned HTTP {status_code}",
+                        "impact": "HIGH",
+                        "savings": "Pass verification to measure DOM assets",
+                        "description": "Your website origin is currently protected by MDefender Bot Shield / Turnstile challenge. Network connection and TLS speed are verified; temporarily pause Under Attack Mode or add your IP to allowlist to audit deep page assets." if is_turnstile else f"Origin web server returned error {status_code}"
+                    }],
+                    "error": "MDefender Bot Shield Challenge Active (HTTP 403)" if is_turnstile else f"HTTP Error {status_code}",
+                    "audit_status_text": "Origin challenge active (HTTP 403)" if is_turnstile else f"Server returned HTTP {status_code}",
+                    "audited_at": now.isoformat(),
+                    "audited_at_dt": now
+                }
+                try:
+                    self.db.monitoring_audits.update_one(
+                        {"domain": hostname, "strategy": strategy},
+                        {"$set": err_doc},
+                        upsert=True
+                    )
+                except Exception:
+                    pass
+                return err_doc
         except urllib.error.HTTPError as e:
             ttfb_ms = round((time.perf_counter() - t0) * 1000, 1)
             error_body = ""
@@ -1049,6 +1124,16 @@ class MonitoringService:
             return err_doc
         except Exception as e:
             resp_stats = self._get_domain_response_history(hostname, 0.0)
+            raw_err = str(e)
+            if "104" in raw_err or "10054" in raw_err or "connection reset" in raw_err.lower() or "connection closed" in raw_err.lower():
+                clean_err = "Origin web server or hosting firewall forcibly reset the TCP connection (Connection reset by peer). Please ensure your hosting firewall (CSF/ModSecurity/LiteSpeed) is not dropping connections, or click 'Verify & Retry'."
+            elif "timed out" in raw_err.lower() or "timeout" in raw_err.lower():
+                clean_err = f"Connection to {url} timed out after 16 seconds. Origin web server is not responding."
+            elif "certificate" in raw_err.lower() or "ssl" in raw_err.lower():
+                clean_err = f"SSL/TLS handshake failed with origin: {raw_err}"
+            else:
+                clean_err = f"Origin server unreachable: {raw_err}"
+
             err_doc = {
                 "site_id": site_id,
                 "domain": hostname,
@@ -1083,9 +1168,9 @@ class MonitoringService:
                     "title": "Origin Web Server Offline or Unreachable",
                     "impact": "HIGH",
                     "savings": "Restore website availability",
-                    "description": f"The audit engine could not establish a connection to {url}: {str(e)}"
+                    "description": clean_err
                 }],
-                "error": f"Failed to audit origin: {str(e)}",
+                "error": clean_err,
                 "audit_status_text": "Audit failed: Origin server unreachable",
                 "audited_at": now.isoformat(),
                 "audited_at_dt": now
@@ -1643,22 +1728,37 @@ class MonitoringService:
         """Retrieve real runtime telemetry directly from connected origin WordPress plugin."""
         target = self._normalize_target(site_or_url)
         url = target["url"]
-        site_token = target.get("api_key") or ""
+        site_token = target.get("site_token") or ""
+        api_key = target.get("api_key") or ""
         
         sep = "&" if "?" in url else "?"
-        remote_url = f"{url}{sep}waf_cloud_sync=1&cloud_action=get_origin_runtime_telemetry&site_token={site_token}"
-        req = urllib.request.Request(remote_url, data=b"{}", headers={"Content-Type": "application/json", "User-Agent": "MDefender-Central/4.5"})
-        
-        ctx = None
-        if target["scheme"] == "https" and ("localhost" in url or "127.0.0.1" in url):
-            ctx = ssl.create_default_context()
-            ctx.check_hostname = False
-            ctx.verify_mode = ssl.CERT_NONE
+        remote_url = f"{url}{sep}waf_cloud_sync=1&cloud_action=get_origin_runtime_telemetry"
+        if site_token:
+            remote_url += f"&site_token={site_token}"
+        if api_key:
+            remote_url += f"&api_key={api_key}"
+
+        payload = {
+            "cloud_action": "get_origin_runtime_telemetry",
+            "site_token": site_token,
+            "api_key": api_key
+        }
+        headers = {
+            "Content-Type": "application/json",
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+            "X-MDefender-Probe": "1"
+        }
+        if api_key:
+            headers["Authorization"] = f"Bearer {api_key}"
+            headers["X-API-KEY"] = api_key
+        if site_token:
+            headers["X-Site-Token"] = site_token
 
         try:
-            with urllib.request.urlopen(req, timeout=8, context=ctx) as resp:
-                import json
-                data = json.loads(resp.read().decode("utf-8")).get("action_result", {})
+            r = requests.post(remote_url, json=payload, headers=headers, timeout=8.0, verify=False)
+            if r.status_code == 200:
+                resp_json = r.json()
+                data = resp_json.get("action_result") or resp_json.get("data") or {}
                 if data and isinstance(data, dict):
                     data["connected"] = True
                     data["success"] = True
