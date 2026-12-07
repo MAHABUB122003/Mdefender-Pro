@@ -43,11 +43,12 @@ $filename = mdef_rescue_sanitize($_REQUEST['filename'] ?? $pushed['filename'] ??
 $mdef_authorized = (defined('ABSPATH') && function_exists('current_user_can') && current_user_can('manage_options'));
 if (!$mdef_authorized) {
     $req_key = trim((string) ($_SERVER['HTTP_X_API_KEY'] ?? $_REQUEST['api_key'] ?? $pushed['api_key'] ?? ''));
+    $req_token = trim((string) ($_SERVER['HTTP_X_SITE_TOKEN'] ?? $_REQUEST['site_token'] ?? $pushed['site_token'] ?? ''));
     $req_auth = trim((string) ($_SERVER['HTTP_AUTHORIZATION'] ?? ''));
     if (stripos($req_auth, 'Bearer ') === 0) {
         $req_key = trim(substr($req_auth, 7));
     }
-    if (!empty($req_key) && strlen($req_key) >= 16) {
+    if ((!empty($req_key) && strlen($req_key) >= 16) || (!empty($req_token) && strlen($req_token) >= 16)) {
         $wp_cfg = rtrim($wp_root, '/\\') . '/wp-config.php';
         if (file_exists($wp_cfg)) {
             $cfg_txt = @file_get_contents($wp_cfg);
@@ -62,11 +63,11 @@ if (!$mdef_authorized) {
                 $mysqli = @new mysqli($m_h[1], $m_u[1], $m_p[1], $m_db[1]);
                 if ($mysqli && !$mysqli->connect_errno) {
                     $opt_tbl = $mysqli->real_escape_string($tbl_prefix . 'options');
-                    $res = @$mysqli->query("SELECT option_value FROM `{$opt_tbl}` WHERE option_name IN ('waf_fw_api_key', 'waf_fw_ml_api_key', 'waf_fw_site_token')");
+                    $res = @$mysqli->query("SELECT option_value FROM `{$opt_tbl}` WHERE option_name IN ('waf_fw_api_key', 'waf_fw_ml_api_key', 'waf_fw_site_api_key', 'waf_fw_site_token')");
                     if ($res) {
                         while ($row = $res->fetch_assoc()) {
                             $val = trim((string) ($row['option_value'] ?? ''));
-                            if (!empty($val) && hash_equals($val, $req_key)) {
+                            if (!empty($val) && ((!empty($req_key) && hash_equals($val, $req_key)) || (!empty($req_token) && hash_equals($val, $req_token)))) {
                                 $mdef_authorized = true;
                                 break;
                             }

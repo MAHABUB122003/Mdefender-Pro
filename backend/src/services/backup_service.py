@@ -165,181 +165,50 @@ class BackupService:
     # Dispatch Action to Remote WordPress Plugin via Fleet REST API
     # -------------------------------------------------------------------------
     def dispatch_remote_wp_action(self, website: Dict[str, Any], action_payload: Dict[str, Any], timeout: float = 60.0) -> Dict[str, Any]:
-        url = website.get("url") or f"https://{website.get('domain')}"
-        target_url = url.rstrip("/")
-        if not target_url.startswith("http://") and not target_url.startswith("https://"):
-            target_url = f"https://{target_url}"
-
-        # Collect all possible candidate keys and site tokens for this tenant
-        candidate_keys = []
-        for k in [
-            website.get("api_key"),
-            website.get("wordpress_connection", {}).get("api_key") if isinstance(website.get("wordpress_connection"), dict) else None,
-            website.get("site_token"),
-            website.get("wordpress_connection", {}).get("site_token") if isinstance(website.get("wordpress_connection"), dict) else None,
-            website.get("wordpress_connection", {}).get("raw_site_token") if isinstance(website.get("wordpress_connection"), dict) else None,
-        ]:
-            if k and isinstance(k, str) and k.strip() and k.strip() not in candidate_keys:
-                candidate_keys.append(k.strip())
-        if not candidate_keys:
-            candidate_keys = [""]
-
-        primary_api_key = candidate_keys[0]
-        primary_site_token = website.get("site_token") or ""
+        from src.utils.wp_origin_client import dispatch_wp_sync
 
         action_name = action_payload.get("action", "")
-        url_params = f"waf_cloud_sync=1&action={action_name}"
-        if "filename" in action_payload and action_payload["filename"]:
-            url_params += f"&filename={urllib.parse.quote(str(action_payload['filename']))}"
-        if "type" in action_payload and action_payload["type"]:
-            url_params += f"&type={action_payload['type']}"
-        if primary_api_key:
-            url_params += f"&api_key={primary_api_key}"
-        if primary_site_token:
-            url_params += f"&site_token={primary_site_token}"
+        extra_params = {}
+        if action_payload.get("filename"):
+            extra_params["filename"] = str(action_payload["filename"])
+        if action_payload.get("type"):
+            extra_params["type"] = str(action_payload["type"])
 
-        sep = "&" if "?" in target_url else "?"
+        res = dispatch_wp_sync(
+            website,
+            action=action_name or None,
+            payload=action_payload,
+            extra_params=extra_params,
+            method="POST",
+            timeout=timeout,
+            db=self.db,
+            include_rescue=True,
+        )
+        if res.get("success"):
+            raw = res.get("raw")
+            if isinstance(raw, dict):
+                return raw
+            return {"status": "success", "action_result": res.get("action_result") or {"success": True}}
+        return {"status": "error", "message": res.get("message") or "Failed to communicate with WordPress origin server."}
 
-        candidates = [
-            f"{target_url}/wp-content/plugins/mdefender-pro/waf-rescue.php?{url_params}",
-            f"{target_url}/?rest_route=/waf-fw/v1/sync&{url_params}",
-            f"{target_url}/wp-json/waf-fw/v1/sync?{url_params}",
-            f"{target_url}/wp-admin/admin-ajax.php?{url_params}",
-            f"{target_url}/wp-login.php?{url_params}",
-            f"{target_url}{sep}{url_params}",
-            f"{target_url}/index.php?{url_params}",
-        ]
-        # Prioritize known working endpoint if cached
-        if target_url in self._working_endpoints and self._working_endpoints[target_url] in candidates:
-            cached_ep = self._working_endpoints[target_url]
-            candidates.remove(cached_ep)
-            candidates.insert(0, cached_ep)
-
-        raw_body = json.dumps(action_payload, separators=(',', ':')) if action_payload else ""
-        last_error_msg = None
-        session = self.get_http_session()
-
-        for ep in candidates:
-            for active_key in candidate_keys:
-                ts = str(int(time.time()))
-                nonce = secrets.token_hex(16)
-                secret = active_key or primary_site_token or ""
-                sig = hmac.new(secret.encode("utf-8"), f"{ts}.{nonce}.{raw_body}".encode("utf-8"), hashlib.sha256).hexdigest() if secret else ""
-
-                headers = {
-                    "Content-Type": "application/json",
-                    "User-Agent": "MDefender-Pro-CloudAction/1.0",
-                    "X-MDefender-Timestamp": ts,
-                    "X-MDefender-Nonce": nonce,
-                }
-                if sig:
-                    headers["X-MDefender-Signature"] = sig
-                if active_key:
-                    headers["Authorization"] = f"Bearer {active_key}"
-                    headers["X-API-Key"] = active_key
-                if primary_site_token:
-                    headers["X-Site-Token"] = primary_site_token
-
-                try:
-                    resp = session.post(ep, data=raw_body, headers=headers, timeout=timeout, verify=False)
-                    if resp.status_code == 200:
-                        try:
-                            data = resp.json()
-                            if isinstance(data, dict):
-                                if data.get("action_result") or data.get("status") in ("success", "ok") or data.get("success"):
-                                    self._working_endpoints[target_url] = ep
-                                    return data
-                                if data.get("status") == "error":
-                                    last_error_msg = data.get("message")
-                        except Exception:
-                            self._working_endpoints[target_url] = ep
-                            return {"status": "success", "action_result": {"success": True}}
-                    elif resp.status_code in (400, 401, 403, 500, 502, 503):
-                        try:
-                            edata = resp.json()
-                            if isinstance(edata, dict) and (edata.get("message") or edata.get("detail")):
-                                last_error_msg = edata.get("message") or edata.get("detail")
-                        except Exception:
-                            pass
-                except Exception as e:
-                    logger.debug(f"Backup dispatch to {ep} failed: {e}")
-                    last_error_msg = str(e)
-                    continue
-
-        return {"status": "error", "message": last_error_msg or "Failed to communicate with WordPress origin server."}
-
-    def dispatch_remote_backup_query(self, website: Dict[str, Any], timeout: float = 15.0) -> Dict[str, Any]:
+    def dispatch_remote_backup_query(self, website: Dict[str, Any], timeout: float = 8.0) -> Dict[str, Any]:
         """Query remote WordPress site for physical backup files directly."""
-        url = website.get("url") or f"https://{website.get('domain')}"
-        target_url = url.rstrip("/")
-        if not target_url.startswith("http://") and not target_url.startswith("https://"):
-            target_url = f"https://{target_url}"
+        from src.utils.wp_origin_client import dispatch_wp_sync
 
-        candidate_keys = []
-        for k in [
-            website.get("api_key"),
-            website.get("wordpress_connection", {}).get("api_key") if isinstance(website.get("wordpress_connection"), dict) else None,
-            website.get("site_token"),
-            website.get("wordpress_connection", {}).get("site_token") if isinstance(website.get("wordpress_connection"), dict) else None,
-        ]:
-            if k and isinstance(k, str) and k.strip() and k.strip() not in candidate_keys:
-                candidate_keys.append(k.strip())
-        if not candidate_keys:
-            candidate_keys = [""]
-
-        primary_api_key = candidate_keys[0]
-        primary_site_token = website.get("site_token") or ""
-
-        url_params = "waf_cloud_sync=1&action=get_backups"
-        if primary_api_key:
-            url_params += f"&api_key={primary_api_key}"
-        if primary_site_token:
-            url_params += f"&site_token={primary_site_token}"
-        sep = "&" if "?" in target_url else "?"
-
-        endpoints = [
-            f"{target_url}/wp-content/plugins/mdefender-pro/waf-rescue.php?{url_params}",
-            f"{target_url}/wp-json/waf-fw/v1/remote-backups?{url_params}",
-            f"{target_url}/?rest_route=/waf-fw/v1/remote-backups&{url_params}",
-            f"{target_url}/?rest_route=/waf-fw/v1/sync&{url_params}",
-            f"{target_url}{sep}{url_params}",
-        ]
-
-        for ep in endpoints:
-            for active_key in candidate_keys:
-                ts = str(int(time.time()))
-                nonce = secrets.token_hex(16)
-                secret = active_key or primary_site_token or ""
-                sig = hmac.new(secret.encode("utf-8"), f"{ts}.{nonce}.".encode("utf-8"), hashlib.sha256).hexdigest() if secret else ""
-
-                headers = {
-                    "Content-Type": "application/json",
-                    "User-Agent": "MDefender-Pro-CloudAction/1.0",
-                    "X-MDefender-Timestamp": ts,
-                    "X-MDefender-Nonce": nonce,
-                }
-                if sig:
-                    headers["X-MDefender-Signature"] = sig
-                if active_key:
-                    headers["Authorization"] = f"Bearer {active_key}"
-                    headers["X-API-Key"] = active_key
-                if primary_site_token:
-                    headers["X-Site-Token"] = primary_site_token
-
-                try:
-                    resp = requests.get(ep, headers=headers, timeout=timeout, verify=False)
-                    if resp.status_code == 200:
-                        try:
-                            data = resp.json()
-                            if isinstance(data, dict):
-                                bks = data.get("backups") or (data.get("action_result") or {}).get("backups")
-                                if bks or data.get("status") == "success":
-                                    return {"status": "success", "backups": bks or []}
-                        except Exception:
-                            pass
-                except Exception:
-                    continue
-        return {}
+        res = dispatch_wp_sync(
+            website,
+            action="get_backups",
+            method="GET",
+            timeout=min(timeout, 6.0),
+            db=self.db,
+            include_rescue=True,
+        )
+        if res.get("success"):
+            data = res.get("raw") or res.get("data") or {}
+            if isinstance(data, dict):
+                bks = data.get("backups") or (data.get("action_result") or {}).get("backups")
+                return {"status": "success", "backups": bks or []}
+        return {"status": "error", "message": res.get("message") or "Backup query failed"}
 
     # -------------------------------------------------------------------------
     # 1. Retrieve Backups Catalog for Website (Two-Way Bidirectional Parity)
@@ -412,13 +281,13 @@ class BackupService:
         # 2. If website is a remote WordPress site, query WordPress origin
         if not self.is_local_site(website) and (website.get("url") or website.get("api_key")):
             try:
-                # Primary: Query dedicated remote-backups REST endpoint
-                remote_res = self.dispatch_remote_backup_query(website, timeout=12.0)
+                # Primary: Query dedicated remote-backups endpoint
+                remote_res = self.dispatch_remote_backup_query(website, timeout=6.0)
                 remote_bks = remote_res.get("backups") or (remote_res.get("action_result") or {}).get("backups") or []
 
-                if not remote_bks:
-                    # Secondary: Query sync inventory endpoint
-                    sync_res = self.dispatch_remote_wp_action(website, {"action": "sync"}, timeout=8.0)
+                if remote_res.get("status") != "success" and not remote_bks:
+                    # Secondary: Query sync inventory endpoint only if primary query failed
+                    sync_res = self.dispatch_remote_wp_action(website, {"action": "sync"}, timeout=6.0)
                     inv = sync_res.get("inventory") or sync_res.get("data") or {}
                     remote_bks = inv.get("backups") or (sync_res.get("action_result") or {}).get("backups") or []
 

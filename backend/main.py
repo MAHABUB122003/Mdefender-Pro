@@ -1859,9 +1859,6 @@ def push_to_fleet_async(target_sites, payload, full_sync=True):
         del_ip = (payload.get('ip') or '').strip()
 
         for s in target_sites:
-            raw_url = str(s.get('url') or s.get('domain') or '').strip().rstrip('/')
-            site_url = ('https://' + raw_url) if not raw_url.startswith(('http://', 'https://')) else raw_url
-            site_key = s.get('api_key') or ''
             s_id = str(s.get('_id') or s.get('id') or '')
             s_uid = str(s.get('user_id') or '')
 
@@ -1871,7 +1868,9 @@ def push_to_fleet_async(target_sites, payload, full_sync=True):
 
             if full_sync:
                 try:
-                    c_query = {'$or': [{'website_id': s_id}, {'website_id': 'all'}, {'user_id': s_uid}, {'added_by_user_id': s_uid}]}
+                    owner_scope = {'$or': [{'user_id': s_uid}, {'added_by_user_id': s_uid}]} if s_uid else {'website_id': s_id}
+                    site_scope = {'$or': [{'website_id': s_id}, {'website_id': 'all'}]}
+                    c_query = {'$and': [owner_scope, site_scope]}
                     for item in db.country_blocks.find(c_query):
                         cc = (item.get('country_code') or '').strip().upper()
                         if cc and len(cc) == 2 and cc not in site_countries:
@@ -1882,7 +1881,7 @@ def push_to_fleet_async(target_sites, payload, full_sync=True):
                         site_countries = [c for c in site_countries if c != del_c_code]
 
                     now_dt = datetime.now()
-                    ip_query = {'$or': [{'website_id': s_id}, {'website_id': 'all'}, {'user_id': s_uid}, {'added_by_user_id': s_uid}]}
+                    ip_query = {'$and': [owner_scope, site_scope]}
                     for item in db.blacklist.find(ip_query):
                         ip_v = (item.get('ip') or '').strip()
                         if not ip_v:
@@ -1912,32 +1911,24 @@ def push_to_fleet_async(target_sites, payload, full_sync=True):
                     site_ips = []
                     site_whitelists = []
 
-            headers = {
-                'Authorization': f'Bearer {site_key}',
-                'X-API-Key': site_key,
-                'Content-Type': 'application/json',
-                'User-Agent': 'MDefender-Cloud/2.0'
-            }
-            # Include api_key and site_token in query string in case LiteSpeed/Apache strips Authorization headers
-            remote_url = f"{site_url}/?waf_cloud_sync=1&api_key={site_key}&site_token={site_key}"
-
             send_payload = dict(payload)
-            send_payload['api_key'] = site_key
-            send_payload['site_token'] = site_key
             if full_sync:
                 send_payload['blocked_countries'] = site_countries
                 send_payload['blacklist'] = site_ips
                 send_payload['whitelist'] = site_whitelists
 
             try:
-                requests.post(remote_url, json=send_payload, headers=headers, timeout=8.0, verify=False)
+                from src.utils.wp_origin_client import dispatch_wp_sync
+                dispatch_wp_sync(
+                    s,
+                    action=action_name or None,
+                    payload=send_payload,
+                    method='POST',
+                    timeout=8.0,
+                    db=db,
+                )
             except Exception:
-                if site_url.startswith('https://'):
-                    clean_host = raw_url.replace('https://', '').replace('http://', '')
-                    try:
-                        requests.post(f"http://{clean_host}/?waf_cloud_sync=1&api_key={site_key}&site_token={site_key}", json=send_payload, headers=headers, timeout=8.0, verify=False)
-                    except Exception:
-                        pass
+                pass
 
     import threading
     t = threading.Thread(target=_worker, daemon=True)
@@ -2015,22 +2006,20 @@ async def user_get_blacklist(request: Request, user: dict = Depends(verify_user_
 
     def _fetch_site_bl(s):
         raw_url = str(s.get('url') or s.get('domain') or '').strip().rstrip('/')
-        site_url = ('https://' + raw_url) if not raw_url.startswith(('http://', 'https://')) else raw_url
-        site_key = s.get('api_key') or ''
         site_domain = s.get('domain') or raw_url.replace('http://', '').replace('https://', '').split('/')[0]
         s_id = str(s.get('_id') or s.get('id') or '')
         try:
-            remote_url = f"{site_url}/?waf_cloud_sync=1&action=get_blacklist"
-            headers = {'Authorization': f'Bearer {site_key}', 'X-API-Key': site_key, 'User-Agent': 'MDefender-Cloud/2.0'}
-            resp = None
-            try:
-                resp = requests.get(remote_url, headers=headers, timeout=1.0, verify=False)
-            except Exception:
-                if site_url.startswith('https://'):
-                    clean_host = raw_url.replace('https://', '').replace('http://', '')
-                    resp = requests.get(f"http://{clean_host}/?waf_cloud_sync=1&action=get_blacklist", headers=headers, timeout=1.0, verify=False)
-            if resp and resp.status_code == 200:
-                data = resp.json()
+            from src.utils.wp_origin_client import dispatch_wp_sync
+            res = dispatch_wp_sync(
+                s,
+                action='get_blacklist',
+                method='GET',
+                timeout=4.5,
+                db=db,
+                user=user,
+            )
+            if res.get('success'):
+                data = res.get('raw') or res.get('data') or {}
                 return data.get('blacklist', []) if isinstance(data, dict) else [], s_id, site_domain
         except Exception:
             pass
@@ -2687,22 +2676,20 @@ async def user_get_country_blocks(request: Request, user: dict = Depends(verify_
 
     def _fetch_site_cb(s):
         raw_url = str(s.get('url') or s.get('domain') or '').strip().rstrip('/')
-        site_url = ('https://' + raw_url) if not raw_url.startswith(('http://', 'https://')) else raw_url
-        site_key = s.get('api_key') or ''
         site_domain = s.get('domain') or raw_url.replace('http://', '').replace('https://', '').split('/')[0]
         s_id = str(s.get('_id') or s.get('id') or '')
         try:
-            remote_url = f"{site_url}/?waf_cloud_sync=1&action=get_country_blocks"
-            headers = {'Authorization': f'Bearer {site_key}', 'X-API-Key': site_key, 'User-Agent': 'MDefender-Cloud/2.0'}
-            resp = None
-            try:
-                resp = requests.get(remote_url, headers=headers, timeout=1.0, verify=False)
-            except Exception:
-                if site_url.startswith('https://'):
-                    clean_host = raw_url.replace('https://', '').replace('http://', '')
-                    resp = requests.get(f"http://{clean_host}/?waf_cloud_sync=1&action=get_country_blocks", headers=headers, timeout=1.0, verify=False)
-            if resp and resp.status_code == 200:
-                c_data = resp.json()
+            from src.utils.wp_origin_client import dispatch_wp_sync
+            res = dispatch_wp_sync(
+                s,
+                action='get_country_blocks',
+                method='GET',
+                timeout=4.5,
+                db=db,
+                user=user,
+            )
+            if res.get('success'):
+                c_data = res.get('raw') or res.get('data') or {}
                 return c_data.get('country_blocks', []) if isinstance(c_data, dict) else [], s_id, site_domain
         except Exception:
             pass

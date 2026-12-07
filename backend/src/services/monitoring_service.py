@@ -1415,23 +1415,33 @@ class MonitoringService:
                 "sites_status": []
             }
 
-        # Query recent probes in last 24h
+        # Scope probes and SSL records strictly to the current tenant's websites
+        site_ids = [str(s.get("_id") or s.get("id") or "") for s in sites if s.get("_id") or s.get("id")]
+        domains = []
+        for s in sites:
+            raw_d = str(s.get("domain") or s.get("url") or "").strip().lower()
+            clean_d = raw_d.replace("https://", "").replace("http://", "").split("/")[0].split(":")[0]
+            if clean_d and clean_d not in domains:
+                domains.append(clean_d)
+            if raw_d and raw_d not in domains:
+                domains.append(raw_d)
+
         now = datetime.now()
         yesterday = now - timedelta(hours=24)
-        probes = list(self.db.monitoring_probes.find({"checked_at": {"$gte": yesterday}}))
+        probe_scope = {"$or": [{"site_id": {"$in": site_ids}}, {"domain": {"$in": domains}}]} if (site_ids or domains) else {"site_id": "__none__"}
+        probes = list(self.db.monitoring_probes.find({"$and": [probe_scope, {"checked_at": {"$gte": yesterday}}]}))
 
         # Calculate uptime
         total_probes = len(probes)
         online_probes = sum(1 for p in probes if p.get("is_online"))
-        uptime_pct = round((online_probes / total_probes) * 100, 1) if total_probes > 0 else 99.9
+        uptime_pct = round((online_probes / total_probes) * 100, 1) if total_probes > 0 else 100.0
 
         # Average response time
         valid_latencies = [p.get("ttfb_ms", 0) for p in probes if p.get("ttfb_ms", 0) > 0]
-        avg_latency = round(sum(valid_latencies) / len(valid_latencies), 1) if valid_latencies else 240.0
+        avg_latency = round(sum(valid_latencies) / len(valid_latencies), 1) if valid_latencies else 0.0
 
-        # Query SSL docs
-        ssl_docs = list(self.db.ssl_monitoring.find({}))
-        ssl_map = {d.get("domain"): d for d in ssl_docs}
+        # Query SSL docs scoped to user's sites/domains
+        ssl_docs = list(self.db.ssl_monitoring.find(probe_scope))
 
         ssl_secured = sum(1 for d in ssl_docs if d.get("has_ssl") and not d.get("is_expired"))
         ssl_expiring = sum(1 for d in ssl_docs if d.get("expiring_soon"))
@@ -1726,51 +1736,28 @@ class MonitoringService:
     # -------------------------------------------------------------------------
     def get_origin_runtime_telemetry(self, site_or_url: Any) -> Dict[str, Any]:
         """Retrieve real runtime telemetry directly from connected origin WordPress plugin."""
-        target = self._normalize_target(site_or_url)
-        url = target["url"]
-        site_token = target.get("site_token") or ""
-        api_key = target.get("api_key") or ""
-        
-        sep = "&" if "?" in url else "?"
-        remote_url = f"{url}{sep}waf_cloud_sync=1&cloud_action=get_origin_runtime_telemetry"
-        if site_token:
-            remote_url += f"&site_token={site_token}"
-        if api_key:
-            remote_url += f"&api_key={api_key}"
+        from src.utils.wp_origin_client import dispatch_wp_sync
 
-        payload = {
-            "cloud_action": "get_origin_runtime_telemetry",
-            "site_token": site_token,
-            "api_key": api_key
-        }
-        headers = {
-            "Content-Type": "application/json",
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
-            "X-MDefender-Probe": "1"
-        }
-        if api_key:
-            headers["Authorization"] = f"Bearer {api_key}"
-            headers["X-API-KEY"] = api_key
-        if site_token:
-            headers["X-Site-Token"] = site_token
-
-        try:
-            r = requests.post(remote_url, json=payload, headers=headers, timeout=8.0, verify=False)
-            if r.status_code == 200:
-                resp_json = r.json()
-                data = resp_json.get("action_result") or resp_json.get("data") or {}
-                if data and isinstance(data, dict):
-                    data["connected"] = True
-                    data["success"] = True
-                    return data
-        except Exception as e:
-            logger.debug(f"[Monitoring] Origin telemetry fetch failed: {e}")
+        site_doc = site_or_url if isinstance(site_or_url, dict) else {"url": self._normalize_target(site_or_url)["url"]}
+        res = dispatch_wp_sync(
+            site_doc,
+            cloud_action="get_origin_runtime_telemetry",
+            method="POST",
+            timeout=8.0,
+            db=self.db,
+        )
+        if res.get("success"):
+            data = res.get("action_result") or res.get("data") or {}
+            if data and isinstance(data, dict):
+                data["connected"] = True
+                data["success"] = True
+                return data
 
         # When plugin sync is offline or unreachable, return honest disconnected state
         return {
             "success": False,
             "connected": False,
-            "message": "Origin WordPress plugin telemetry offline or unreachable",
+            "message": res.get("message") or "Origin WordPress plugin telemetry offline or unreachable",
             "php_version": None,
             "php_memory_usage": None,
             "php_memory_limit": None,
@@ -1784,54 +1771,39 @@ class MonitoringService:
 
     def create_seo_redirect(self, site_or_url: Any, source_url: str, target_url: str, redirect_code: int = 301) -> Dict[str, Any]:
         """Push permanent 301/302 redirect rule to connected WordPress origin."""
-        target = self._normalize_target(site_or_url)
-        url = target["url"]
-        site_token = target.get("api_key") or ""
-        
-        import urllib.parse
-        params = urllib.parse.urlencode({
-            "waf_cloud_sync": "1",
-            "cloud_action": "create_seo_redirect",
-            "site_token": site_token,
+        from src.utils.wp_origin_client import dispatch_wp_sync
+
+        site_doc = site_or_url if isinstance(site_or_url, dict) else {"url": self._normalize_target(site_or_url)["url"]}
+        params = {
             "source_url": source_url,
             "target_url": target_url,
-            "redirect_code": str(redirect_code)
-        })
-        remote_url = f"{url}?{params}"
-        req = urllib.request.Request(remote_url, data=b"{}", headers={"Content-Type": "application/json", "User-Agent": "MDefender-Central/4.5"})
-        
-        ctx = None
-        if target["scheme"] == "https" and ("localhost" in url or "127.0.0.1" in url):
-            ctx = ssl.create_default_context()
-            ctx.check_hostname = False
-            ctx.verify_mode = ssl.CERT_NONE
-
-        try:
-            with urllib.request.urlopen(req, timeout=10, context=ctx) as resp:
-                import json
-                return json.loads(resp.read().decode("utf-8")).get("action_result", {})
-        except Exception as e:
-            return {"success": False, "message": str(e)}
+            "redirect_code": str(redirect_code),
+        }
+        res = dispatch_wp_sync(
+            site_doc,
+            cloud_action="create_seo_redirect",
+            payload=params,
+            extra_params=params,
+            method="POST",
+            timeout=10.0,
+            db=self.db,
+        )
+        if res.get("success"):
+            return res.get("action_result") or {"success": True}
+        return {"success": False, "message": res.get("message") or "Failed to create SEO redirect"}
 
     def get_seo_redirects(self, site_or_url: Any) -> Dict[str, Any]:
         """Fetch all active SEO redirects from origin."""
-        target = self._normalize_target(site_or_url)
-        url = target["url"]
-        site_token = target.get("api_key") or ""
-        
-        sep = "&" if "?" in url else "?"
-        remote_url = f"{url}{sep}waf_cloud_sync=1&cloud_action=get_seo_redirects&site_token={site_token}"
-        req = urllib.request.Request(remote_url, data=b"{}", headers={"Content-Type": "application/json", "User-Agent": "MDefender-Central/4.5"})
-        
-        ctx = None
-        if target["scheme"] == "https" and ("localhost" in url or "127.0.0.1" in url):
-            ctx = ssl.create_default_context()
-            ctx.check_hostname = False
-            ctx.verify_mode = ssl.CERT_NONE
+        from src.utils.wp_origin_client import dispatch_wp_sync
 
-        try:
-            with urllib.request.urlopen(req, timeout=8, context=ctx) as resp:
-                import json
-                return json.loads(resp.read().decode("utf-8")).get("action_result", {})
-        except Exception as e:
-            return {"success": False, "redirects": [], "total": 0}
+        site_doc = site_or_url if isinstance(site_or_url, dict) else {"url": self._normalize_target(site_or_url)["url"]}
+        res = dispatch_wp_sync(
+            site_doc,
+            cloud_action="get_seo_redirects",
+            method="GET",
+            timeout=8.0,
+            db=self.db,
+        )
+        if res.get("success"):
+            return res.get("action_result") or {"success": True, "redirects": [], "total": 0}
+        return {"success": False, "redirects": [], "total": 0}

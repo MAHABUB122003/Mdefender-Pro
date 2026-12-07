@@ -172,11 +172,11 @@ class TestStage6FleetAndTools(unittest.TestCase):
             self.assertTrue(res_ov["data"]["master_shields"]["virtual_patching_shield"])
 
             # 2. Toggle specific directive
-            with patch("src.api.v1.websites_api.get_resilient_session") as mock_sess:
-                mock_resp = MagicMock()
-                mock_resp.status_code = 200
-                mock_resp.json.return_value = {"action_result": {"control": "environment_debug_shield", "enabled": True}}
-                mock_sess.return_value.post.return_value = mock_resp
+            with patch("src.api.v1.websites_api.async_dispatch_wp_sync") as mock_sync:
+                mock_sync.return_value = {
+                    "success": True,
+                    "action_result": {"control": "environment_debug_shield", "enabled": True},
+                }
 
                 toggle_req = HardeningToggleRequest(control="environment_debug_shield", enabled=True)
                 res_tg = asyncio.run(toggle_hardening_control(self.site_id, body=toggle_req, user=self.user))
@@ -184,11 +184,11 @@ class TestStage6FleetAndTools(unittest.TestCase):
                 self.assertEqual(res_tg["data"]["control"], "environment_debug_shield")
 
             # 3. Apply profile preset (strict)
-            with patch("src.api.v1.websites_api.get_resilient_session") as mock_sess2:
-                mock_resp2 = MagicMock()
-                mock_resp2.status_code = 200
-                mock_resp2.json.return_value = {"action_result": {"profile": "strict", "status": "active"}}
-                mock_sess2.return_value.post.return_value = mock_resp2
+            with patch("src.api.v1.websites_api.async_dispatch_wp_sync") as mock_sync2:
+                mock_sync2.return_value = {
+                    "success": True,
+                    "action_result": {"profile": "strict", "status": "active"},
+                }
 
                 profile_req = HardeningProfileRequest(profile="strict")
                 res_prof = asyncio.run(apply_hardening_preset(self.site_id, body=profile_req, user=self.user))
@@ -199,11 +199,11 @@ class TestStage6FleetAndTools(unittest.TestCase):
         """Verify database optimizer status querying and optimization trigger."""
         with patch("src.api.v1.websites_api.get_owned_website", return_value=self.mock_site), \
              patch("src.api.v1.websites_api.get_licensed_website", return_value=self.mock_site), \
-             patch("requests.get") as mock_get, \
-             patch("requests.post") as mock_post:
+             patch("src.api.v1.websites_api.MongoDB", return_value=MagicMock()), \
+             patch("src.api.v1.websites_api.async_dispatch_wp_sync") as mock_sync:
 
-            mock_get.return_value.status_code = 200
-            mock_get.return_value.json.return_value = {
+            mock_sync.return_value = {
+                "success": True,
                 "action_result": {
                     "success": True,
                     "db_name": "wp_test",
@@ -215,8 +215,8 @@ class TestStage6FleetAndTools(unittest.TestCase):
             self.assertTrue(res_st["success"])
             self.assertEqual(res_st["data"]["db_name"], "wp_test")
 
-            mock_post.return_value.status_code = 200
-            mock_post.return_value.json.return_value = {
+            mock_sync.return_value = {
+                "success": True,
                 "action_result": {
                     "success": True,
                     "cleaned_items": 57,

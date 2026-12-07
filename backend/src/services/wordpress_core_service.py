@@ -416,54 +416,33 @@ class WordPressCoreService:
     # 6. Update WordPress Core Engine (Single & Fleet)
     # -------------------------------------------------------------------------
     def _dispatch_core_update(self, site: Dict[str, Any], target_version: str) -> Dict[str, Any]:
-        import requests
-        from urllib.parse import urlencode
+        from src.utils.wp_origin_client import dispatch_wp_sync
 
         target_url = str(site.get("url") or site.get("domain") or "").strip().rstrip("/")
         if not target_url:
             raise RuntimeError("WordPress site URL is missing")
-        if not target_url.startswith(("http://", "https://")):
-            scheme = "http" if site.get("domain") in ("localhost", "127.0.0.1") else "https"
-            target_url = f"{scheme}://{target_url}"
 
         api_key = str(site.get("api_key") or "")
         site_token = str(site.get("site_token") or "")
         connection = site.get("wordpress_connection") or {}
         api_key = api_key or str(connection.get("api_key") or "")
-        site_token = site_token or str(connection.get("site_token") or "")
+        site_token = site_token or str(connection.get("raw_site_token") or connection.get("site_token") or "")
         if not api_key and not site_token:
             raise RuntimeError("WordPress site has no configured connection credential")
 
-        query = urlencode({
-            "waf_cloud_sync": "1",
-            "action": "update_core",
-            "version": target_version,
-        })
-        endpoint = f"{target_url}/?{query}"
-        headers = {"Content-Type": "application/json"}
-        if api_key:
-            headers.update({"Authorization": f"Bearer {api_key}", "X-API-Key": api_key})
-        if site_token:
-            headers["X-Site-Token"] = site_token
+        res = dispatch_wp_sync(
+            site,
+            action="update_core",
+            payload={"action": "update_core", "version": target_version},
+            extra_params={"version": target_version},
+            method="POST",
+            timeout=60.0,
+            db=self.db,
+        )
+        if not res.get("success"):
+            raise RuntimeError(res.get("message") or "Could not contact WordPress origin")
 
-        try:
-            response = requests.post(
-                endpoint,
-                json={"action": "update_core", "version": target_version},
-                headers=headers,
-                timeout=60.0,
-            )
-        except requests.RequestException as exc:
-            raise RuntimeError(f"Could not contact WordPress origin: {exc}") from exc
-
-        if response.status_code != 200:
-            raise RuntimeError(f"WordPress origin returned HTTP {response.status_code}")
-        try:
-            payload = response.json()
-        except ValueError as exc:
-            raise RuntimeError("WordPress origin returned invalid JSON") from exc
-
-        action_result = payload.get("action_result") if isinstance(payload, dict) else None
+        action_result = res.get("action_result")
         if not isinstance(action_result, dict) or action_result.get("success") is not True:
             message = action_result.get("message") if isinstance(action_result, dict) else None
             raise RuntimeError(message or "WordPress origin did not confirm the core update")

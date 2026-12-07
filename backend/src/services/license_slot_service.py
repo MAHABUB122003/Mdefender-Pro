@@ -728,19 +728,14 @@ def push_instant_sync_to_wordpress(site_or_user_id=None, is_licensed=True, mode=
     """
     if isinstance(site_or_user_id, dict):
         site = site_or_user_id
-        import requests
-        url = site.get("url") or site.get("domain") or "http://localhost/mahabub"
-        if not str(url).startswith("http"):
-            url = f"http://{url}"
-        target = f"{str(url).rstrip('/')}/wp-admin/admin-ajax.php?action=mdf_cloud_sync&waf_cloud_sync=1&cloud_action=sync_license_state"
-        headers = {
-            "X-MDefender-API-Key": site.get("api_key", ""),
-            "X-MDefender-Site-Token": site.get("site_token", "")
-        }
-        try:
-            resp = requests.get(target, headers=headers, timeout=5)
-            return resp.status_code == 200
-        except Exception:
-            return False
+        from src.utils.wp_origin_client import dispatch_wp_sync
+        res = dispatch_wp_sync(
+            site,
+            cloud_action="sync_license_state",
+            payload={"is_licensed": bool(is_licensed), "mode": mode},
+            method="POST",
+            timeout=6.0,
+        )
+        return bool(res.get("success"))
     from src.api.v1.wordpress_api import push_instant_sync_to_wordpress as _wp_sync
     return _wp_sync(user_id=site_or_user_id, website_id=website_id, wait=wait)

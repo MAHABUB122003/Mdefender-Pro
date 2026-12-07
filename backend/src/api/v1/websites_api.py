@@ -104,6 +104,13 @@ import requests
 from datetime import datetime, timedelta
 from typing import Optional, List, Dict, Any
 from bson import ObjectId
+from src.utils.wp_origin_client import (
+    async_dispatch_wp_sync,
+    dispatch_wp_sync,
+    is_local_mahabub_site,
+    normalize_wp_base_url,
+    resolve_wp_credentials,
+)
 
 
 
@@ -4744,744 +4751,125 @@ async def trigger_website_scan(website_id: str, body: WebsiteScanTriggerRequest 
 
 
 
-        import requests
-
-
-
-
-
-
-
-        sep = "&" if "?" in target_url else "?"
-
-
-
-
-
-
-
-        url_params = f"waf_cloud_sync=1&action=trigger_scan&scan_id={scan_id}&scan_type={scan_type}"
-
-
-
-
-
-
-
-        if api_key:
-
-
-
-
-
-
-
-            url_params += f"&api_key={api_key}"
-
-
-
-
-
-
-
-        if site_token:
-
-
-
-
-
-
-
-            url_params += f"&site_token={site_token}"
-
-
-
-
-
-
-
-        clean_target = target_url.rstrip("/")
-        candidates = [
-            f"{clean_target}/index.php?{url_params}",
-            f"{clean_target}/?{url_params}",
-            f"{clean_target}/wp-json/waf-fw/v1/sync?{url_params}",
-        ]
-
-
-
-
-
-
-
-        headers = {
-
-
-
-
-
-
-
-            "Content-Type": "application/json",
-
-
-
-
-
-
-
-            "User-Agent": "MDefender-Pro-CloudAction/1.0",
-
-
-
-
-
-
-
-        }
-
-
-
-
-
-
-
-        if api_key:
-
-
-
-
-
-
-
-            headers["Authorization"] = f"Bearer {api_key}"
-
-
-
-
-
-
-
-            headers["X-API-Key"] = api_key
-
-
-
-
-
-
-
-        if site_token:
-
-
-
-
-
-
-
-            headers["X-Site-Token"] = site_token
-
-
-
-
-
-
-
-        for ep in candidates:
-
-
-
-
-
-
-
-            try:
-
-
-
-
-
-
-
-                scan_timeout = 45.0 if scan_type == "quick" else 150.0
-                async with httpx.AsyncClient(verify=False, timeout=httpx.Timeout(scan_timeout, connect=5.0)) as _async_client:
-                    resp = await _async_client.post(ep, json={"action": "trigger_scan", "scan_id": scan_id, "scan_type": scan_type}, headers=headers)
-
-
-
-
-
-
-
-                if resp.status_code == 200:
-
-
-
-
-
-
-
-                    resp_json = resp.json()
-
-
-
-
-
-
-
-                    # Check if response is from direct remote-scan-run
-
-
-
-
-
-
-
-                    if resp_json.get("status") == "completed" and "findings" in resp_json:
-
-
-
-
-
-
-
-                        score = resp_json.get("health_score", 100)
-
-
-
-
-
-
-
-                        findings_list = resp_json.get("findings", [])
-
-
-
-
-
-
-
-                        threats_count = resp_json.get("threats_count", len(findings_list))
-
-
-
-
-
-
-
-                        threat_level = "LOW"
-
-
-
-
-
-
-
-                        if score < 50 or threats_count >= 5:
-
-
-
-
-
-
-
-                            threat_level = "HIGH"
-
-
-
-
-
-
-
-                        elif score < 80 or threats_count > 0:
-
-
-
-
-
-
-
-                            threat_level = "MEDIUM"
-
-
-
-
-
-
-
-                        db.malware_scans.update_one(
-                            {"_id": scan_id},
-                            {"$set": {
-                                "status": "completed",
-                                "completed_at": datetime.now(),
-                                "score": score,
-                                "issues_found": threats_count,
-                                "total_scanned": resp_json.get("total_scanned", 0),
-                                "files_scanned": resp_json.get("files_scanned", 0),
-                                "duration": resp_json.get("duration_seconds", 0.5),
-                                "findings": findings_list,
-                                "domains_status": resp_json.get("domains_status", []),
-                                "real_metrics": resp_json.get("real_metrics", {}),
-                                "summary": resp_json.get("summary", {}),
-                                "threat_level": threat_level
-                            }}
+        scan_timeout = 45.0 if scan_type == "quick" else 150.0
+        scan_res = await async_dispatch_wp_sync(
+            website,
+            action="trigger_scan",
+            payload={"action": "trigger_scan", "scan_id": scan_id, "scan_type": scan_type},
+            extra_params={"scan_id": scan_id, "scan_type": scan_type},
+            method="POST",
+            timeout=scan_timeout,
+            db=db,
+            user=user,
+        )
+        if scan_res.get("success"):
+            resp_json = scan_res.get("raw") or scan_res.get("data") or {}
+            if isinstance(resp_json, dict) and resp_json.get("status") == "completed" and "findings" in resp_json:
+                score = resp_json.get("health_score", 100)
+                findings_list = resp_json.get("findings", [])
+                threats_count = resp_json.get("threats_count", len(findings_list))
+                threat_level = "LOW"
+                if score < 50 or threats_count >= 5:
+                    threat_level = "HIGH"
+                elif score < 80 or threats_count > 0:
+                    threat_level = "MEDIUM"
+                db.malware_scans.update_one(
+                    {"_id": scan_id},
+                    {"$set": {
+                        "status": "completed",
+                        "completed_at": datetime.now(),
+                        "score": score,
+                        "issues_found": threats_count,
+                        "total_scanned": resp_json.get("total_scanned", 0),
+                        "files_scanned": resp_json.get("files_scanned", 0),
+                        "duration": resp_json.get("duration_seconds", 0.5),
+                        "findings": findings_list,
+                        "domains_status": resp_json.get("domains_status", []),
+                        "real_metrics": resp_json.get("real_metrics", {}),
+                        "summary": resp_json.get("summary", {}),
+                        "threat_level": threat_level,
+                    }},
+                )
+                if threats_count > 0:
+                    try:
+                        from src.services.notification_service import NotificationService
+                        site_label = website.get("domain") or website.get("name") or website.get("url") or "website"
+                        NotificationService(db).notify(
+                            user_id=str(user["id"]),
+                            title=f"Critical Threat Detected on {site_label}",
+                            message=f"Malware scan identified {threats_count} malicious threat(s) / backdoor(s) on {site_label}. Immediate remediation recommended.",
+                            category="malware_detected",
+                            website_id=str(website["_id"]),
+                            data={"scan_id": scan_id, "threats_count": threats_count, "threat_level": threat_level},
                         )
-
-                        if threats_count > 0:
-                            try:
-                                from src.services.notification_service import NotificationService
-                                NotificationService(db).notify(
-                                    user_id=str(user["id"]),
-                                    title=f"Critical Threat Detected on {domain}",
-                                    message=f"Malware scan identified {threats_count} malicious threat(s) / backdoor(s) on {domain}. Immediate remediation recommended.",
-                                    category="malware_detected",
-                                    website_id=str(website["_id"]),
-                                    data={"scan_id": scan_id, "threats_count": threats_count, "threat_level": threat_level}
-                                )
-                            except Exception as e:
-                                logger.error(f"Failed to dispatch malware notification: {e}")
-
-
-
-
-
-
-
-                        db.websites.update_one(
-
-
-
-
-
-
-
-                            {"_id": website["_id"]},
-
-
-
-
-
-
-
-                            {"$set": {
-
-
-
-
-
-
-
-                                "last_scan_status": "completed",
-
-
-
-
-
-
-
-                                "security_score": score,
-
-
-
-
-
-
-
-                                "threat_level": threat_level,
-
-
-
-
-
-
-
-                                "last_scan": datetime.now().isoformat()
-
-
-
-
-
-
-
-                            }}
-
-
-
-
-
-
-
-                        )
-
-
-
-
-
-
-
-                        return success({
-                            "scan_id": scan_id,
-                            "status": "completed",
-                            "score": score,
-                            "issues_found": threats_count,
-                            "total_scanned": resp_json.get("total_scanned", 0),
-                            "files_scanned": resp_json.get("files_scanned", 0),
-                            "findings": findings_list,
-                            "domains_status": resp_json.get("domains_status", []),
-                            "real_metrics": resp_json.get("real_metrics", {}),
-                            "duration": resp_json.get("duration_seconds", 0.5),
-                            "message": f"Scan completed successfully. Found {threats_count} threats."
-                        })
-
-
-
-
-
-
-
-                    action_res = resp_json.get("action_result") or {}
-
-
-
-
-
-
-
-                    scan_results = action_res.get("scan_results")
-
-
-
-
-
-
-
-                    if scan_results:
-
-
-
-
-
-
-
-                        score = scan_results.get("score", 100)
-
-
-
-
-
-
-
-                        issues_count = scan_results.get("issues_found", 0)
-
-
-
-
-
-
-
-                        threat_level = "LOW"
-
-
-
-
-
-
-
-                        if score < 50 or issues_count >= 5:
-
-
-
-
-
-
-
-                            threat_level = "HIGH"
-
-
-
-
-
-
-
-                        elif score < 80 or issues_count > 0:
-
-
-
-
-
-
-
-                            threat_level = "MEDIUM"
-
-
-
-
-
-
-
-                        db.malware_scans.update_one(
-
-
-
-
-
-
-
-                            {"_id": scan_id},
-
-
-
-
-
-
-
-                            {"$set": {
-
-
-
-
-
-
-
-                                "status": "completed",
-
-
-
-
-
-
-
-                                "completed_at": datetime.now(),
-
-
-
-
-
-
-
-                                "score": score,
-
-
-
-
-
-
-
-                                "issues_found": issues_count,
-
-
-
-
-
-
-
-                                "duration": scan_results.get("duration", 0),
-
-
-
-
-
-
-
-                                "summary": scan_results.get("summary", {}),
-
-
-
-
-
-
-
-                                "results": scan_results.get("results", {}),
-
-
-
-
-
-
-
-                                "threat_level": threat_level
-
-
-
-
-
-
-
-                            }}
-
-
-
-
-
-
-
-                        )
-
-
-
-
-
-
-
-                        db.websites.update_one(
-
-
-
-
-
-
-
-                            {"_id": website["_id"]},
-
-
-
-
-
-
-
-                            {"$set": {
-
-
-
-
-
-
-
-                                "last_scan_status": "completed",
-
-
-
-
-
-
-
-                                "security_score": score,
-
-
-
-
-
-
-
-                                "threat_level": threat_level,
-
-
-
-
-
-
-
-                                "last_scan": datetime.now().isoformat()
-
-
-
-
-
-
-
-                            }}
-
-
-
-
-
-
-
-                        )
-
-
-
-
-
-
-
-                        return success({
-
-
-
-
-
-
-
-                            "scan_id": scan_id,
-
-
-
-
-
-
-
-                            "status": "completed",
-
-
-
-
-
-
-
-                            "score": score,
-
-
-
-
-
-
-
-                            "issues_found": issues_count,
-
-
-
-
-
-
-
-                            "message": f"Scan completed successfully with security score {score}/100."
-
-
-
-
-
-
-
-                        })
-
-
-
-
-
-
-
-                    break
-
-
-
-
-
-
-
-            except Exception:
-
-
-
-
-
-
-
-                pass
-
-
-
-
-
-
+                    except Exception as e:
+                        logger.error(f"Failed to dispatch malware notification: {e}")
+                db.websites.update_one(
+                    {"_id": website["_id"]},
+                    {"$set": {
+                        "last_scan_status": "completed",
+                        "security_score": score,
+                        "threat_level": threat_level,
+                        "last_scan": datetime.now().isoformat(),
+                    }},
+                )
+                return success({
+                    "scan_id": scan_id,
+                    "status": "completed",
+                    "score": score,
+                    "issues_found": threats_count,
+                    "total_scanned": resp_json.get("total_scanned", 0),
+                    "files_scanned": resp_json.get("files_scanned", 0),
+                    "findings": findings_list,
+                    "domains_status": resp_json.get("domains_status", []),
+                    "real_metrics": resp_json.get("real_metrics", {}),
+                    "duration": resp_json.get("duration_seconds", 0.5),
+                    "message": f"Scan completed successfully. Found {threats_count} threats.",
+                })
+            action_res = (resp_json.get("action_result") if isinstance(resp_json, dict) else None) or scan_res.get("action_result") or {}
+            scan_results = action_res.get("scan_results") if isinstance(action_res, dict) else None
+            if scan_results:
+                score = scan_results.get("score", 100)
+                issues_count = scan_results.get("issues_found", 0)
+                threat_level = "LOW"
+                if score < 50 or issues_count >= 5:
+                    threat_level = "HIGH"
+                elif score < 80 or issues_count > 0:
+                    threat_level = "MEDIUM"
+                db.malware_scans.update_one(
+                    {"_id": scan_id},
+                    {"$set": {
+                        "status": "completed",
+                        "completed_at": datetime.now(),
+                        "score": score,
+                        "issues_found": issues_count,
+                        "duration": scan_results.get("duration", 0),
+                        "summary": scan_results.get("summary", {}),
+                        "results": scan_results.get("results", {}),
+                        "threat_level": threat_level,
+                    }},
+                )
+                db.websites.update_one(
+                    {"_id": website["_id"]},
+                    {"$set": {
+                        "last_scan_status": "completed",
+                        "security_score": score,
+                        "threat_level": threat_level,
+                        "last_scan": datetime.now().isoformat(),
+                    }},
+                )
+                return success({
+                    "scan_id": scan_id,
+                    "status": "completed",
+                    "score": score,
+                    "issues_found": issues_count,
+                    "message": f"Scan completed successfully with security score {score}/100.",
+                })
 
     # Autonomous Fallback Scanner: If remote WordPress did not return synchronously, execute cloud audit & local detection
     fallback_findings = []
     local_path = r"C:\xampp\htdocs\mahabub"
-    is_local = (
-        website.get("domain") in ("localhost", "127.0.0.1") or
-        "localhost" in target_url or
-        "127.0.0.1" in target_url or
-        (os.path.exists(local_path) and ("mahabub" in target_url or "localhost" in target_url))
-    )
+    is_local = os.path.exists(local_path) and is_local_mahabub_site(website)
 
     if is_local and os.path.exists(local_path):
         try:
@@ -5673,59 +5061,33 @@ async def get_website_scans(website_id: str, limit: int = 10, user=Depends(get_c
 
     live_scan = None
     if target_url:
-        import requests
-        sep = "&" if "?" in target_url else "?"
-        url_params = "waf_cloud_sync=1&action=get_scan_results"
-        if api_key:
-            url_params += f"&api_key={api_key}"
-        if site_token:
-            url_params += f"&site_token={site_token}"
-        clean_target = target_url.rstrip("/")
-        if clean_target.endswith(".php"):
-            candidates = [f"{clean_target}?{url_params}"]
-        else:
-            candidates = [
-                f"{clean_target}/index.php?{url_params}",
-                f"{clean_target}/index.php?waf_cloud_sync=1&action=get_latest_scan" + (f"&api_key={api_key}" if api_key else ""),
-                f"{clean_target}/?{url_params}",
-                f"{clean_target}/wp-json/waf-fw/v1/sync?{url_params}",
-            ]
-        headers = {
-            "Content-Type": "application/json",
-            "User-Agent": "MDefender-Pro-CloudAction/1.0"
-        }
-        if api_key:
-            headers["Authorization"] = f"Bearer {api_key}"
-            headers["X-API-Key"] = api_key
-        if site_token:
-            headers["X-Site-Token"] = site_token
-
-        for ep in candidates:
-            try:
-                async with httpx.AsyncClient(verify=False, timeout=httpx.Timeout(5.0, connect=2.5)) as _async_client:
-                    resp = await _async_client.post(ep, json={"action": "get_scan_results"}, headers=headers)
-                if resp.status_code == 200:
-                    rj = resp.json()
-                    if rj.get("success") or rj.get("status") == "completed":
-                        live_scan = {
-                            "_id": "live_" + str(int(time.time())),
-                            "website_id": w_id,
-                            "domain": website.get("domain"),
-                            "status": "completed",
-                            "score": rj.get("health_score", 100),
-                            "health_score": rj.get("health_score", 100),
-                            "issues_found": rj.get("issues_found", len(rj.get("findings", []))),
-                            "total_scanned": rj.get("total_scanned", 0),
-                            "files_scanned": rj.get("files_scanned", 0),
-                            "findings": rj.get("findings", []),
-                            "real_metrics": rj.get("real_metrics", {}),
-                            "summary": rj.get("summary", {}),
-                            "duration": rj.get("duration_seconds", 0),
-                            "completed_at": rj.get("timestamp") or datetime.now().isoformat()
-                        }
-                        break
-            except Exception:
-                pass
+        scan_res = await async_dispatch_wp_sync(
+            website,
+            action="get_scan_results",
+            method="POST",
+            timeout=6.0,
+            db=db,
+            user=user,
+        )
+        if scan_res.get("success"):
+            rj = scan_res.get("raw") or scan_res.get("data") or {}
+            if isinstance(rj, dict) and (rj.get("success") or rj.get("status") == "completed"):
+                live_scan = {
+                    "_id": "live_" + str(int(time.time())),
+                    "website_id": w_id,
+                    "domain": website.get("domain"),
+                    "status": "completed",
+                    "score": rj.get("health_score", 100),
+                    "health_score": rj.get("health_score", 100),
+                    "issues_found": rj.get("issues_found", len(rj.get("findings", []))),
+                    "total_scanned": rj.get("total_scanned", 0),
+                    "files_scanned": rj.get("files_scanned", 0),
+                    "findings": rj.get("findings", []),
+                    "real_metrics": rj.get("real_metrics", {}),
+                    "summary": rj.get("summary", {}),
+                    "duration": rj.get("duration_seconds", 0),
+                    "completed_at": rj.get("timestamp") or datetime.now().isoformat(),
+                }
 
     # Remove truly abandoned or stuck queued scans older than 30 minutes
     try:
@@ -5877,25 +5239,19 @@ async def quarantine_website_file(website_id: str, body: dict = None, user=Depen
     if api_key:
         headers['Authorization'] = f'Bearer {api_key}'
         headers['X-API-Key'] = api_key
-    if site_token:
-        headers['X-Site-Token'] = site_token
-    sep = '&' if '?' in target_url else '?'
-    candidates = [
-        f"{target_url}{sep}waf_cloud_sync=1&action=quarantine_file&api_key={api_key}&site_token={site_token}",
-        f"{target_url}/index.php?waf_cloud_sync=1&action=quarantine_file&api_key={api_key}&site_token={site_token}",
-        f"{target_url}/index.php?rest_route=/waf-fw/v1/remote-scan-quarantine&waf_cloud_sync=1&api_key={api_key}&site_token={site_token}",
-        f"{target_url}/wp-json/waf-fw/v1/remote-scan-quarantine?waf_cloud_sync=1&api_key={api_key}&site_token={site_token}"
-    ]
-    result_payload = {'status': 'success', 'message': f'File {file_path} marked as quarantined.'}
-    for ep in candidates:
-        try:
-            async with httpx.AsyncClient(verify=False, timeout=httpx.Timeout(8.0, connect=3.0)) as _async_client:
-                r = await _async_client.post(ep, json={'file': file_path, 'action': 'quarantine_file', 'api_key': api_key, 'site_token': site_token}, headers=headers)
-            if r.status_code == 200:
-                result_payload = r.json()
-                break
-        except Exception:
-            pass
+    q_res = await async_dispatch_wp_sync(
+        website,
+        action="quarantine_file",
+        payload={"file": file_path},
+        method="POST",
+        timeout=10.0,
+        db=MongoDB(),
+        user=user,
+    )
+    if q_res.get("success"):
+        result_payload = q_res.get("raw") or q_res.get("data") or {"status": "success", "message": f"File {file_path} marked as quarantined."}
+    else:
+        raise HTTPException(status_code=502, detail=q_res.get("message") or f"Failed to quarantine {file_path} on WordPress origin.")
 
 
 
@@ -5994,68 +5350,38 @@ async def quarantine_website_file(website_id: str, body: dict = None, user=Depen
 async def diff_website_file(website_id: str, body: dict = None, user=Depends(get_current_user)):
     website = get_licensed_website(user, website_id)
     file_path = (body or {}).get("file", "")
-    target_url = website.get("url") or website.get("domain") or ""
-    if target_url and not target_url.startswith("http"):
-        target_url = f"https://{target_url}" if website.get("domain") not in ("localhost", "127.0.0.1") else "http://localhost"
-    import requests
-    api_key = website.get('api_key') or ''
-    site_token = website.get('site_token') or ''
-    headers = {'Content-Type': 'application/json', 'User-Agent': 'MDefender-Pro-CloudAction/1.0'}
-    if api_key:
-        headers['Authorization'] = f'Bearer {api_key}'
-        headers['X-API-Key'] = api_key
-    if site_token:
-        headers['X-Site-Token'] = site_token
-    sep = '&' if '?' in target_url else '?'
-    candidates = [
-        f"{target_url}{sep}waf_cloud_sync=1&action=diff_core_file&api_key={api_key}&site_token={site_token}",
-        f"{target_url}/index.php?waf_cloud_sync=1&action=diff_core_file&api_key={api_key}&site_token={site_token}"
-    ]
-    diff_data = {'file': file_path, 'original_code': '', 'local_code': ''}
-    for ep in candidates:
-        try:
-            async with httpx.AsyncClient(verify=False, timeout=httpx.Timeout(10.0, connect=3.0)) as _async_client:
-                r = await _async_client.post(ep, json={'file': file_path, 'action': 'diff_core_file', 'api_key': api_key, 'site_token': site_token}, headers=headers)
-            if r.status_code == 200:
-                resp_json = r.json()
-                diff_data = resp_json.get('data') or resp_json
-                break
-        except Exception:
-            pass
+    d_res = await async_dispatch_wp_sync(
+        website,
+        action="diff_core_file",
+        payload={"file": file_path},
+        method="POST",
+        timeout=12.0,
+        db=MongoDB(),
+        user=user,
+    )
+    diff_data = {"file": file_path, "original_code": "", "local_code": ""}
+    if d_res.get("success"):
+        raw = d_res.get("raw") or {}
+        diff_data = raw.get("data") or d_res.get("data") or raw
     return success(diff_data)
 
 @router.post("/{website_id}/scan/view-file")
 async def view_website_file(website_id: str, body: dict = None, user=Depends(get_current_user)):
     website = get_licensed_website(user, website_id)
     file_path = (body or {}).get("file", "")
-    target_url = website.get("url") or website.get("domain") or ""
-    if target_url and not target_url.startswith("http"):
-        target_url = f"https://{target_url}" if website.get("domain") not in ("localhost", "127.0.0.1") else "http://localhost"
-    import requests
-    api_key = website.get('api_key') or ''
-    site_token = website.get('site_token') or ''
-    headers = {'Content-Type': 'application/json', 'User-Agent': 'MDefender-Pro-CloudAction/1.0'}
-    if api_key:
-        headers['Authorization'] = f'Bearer {api_key}'
-        headers['X-API-Key'] = api_key
-    if site_token:
-        headers['X-Site-Token'] = site_token
-    sep = '&' if '?' in target_url else '?'
-    candidates = [
-        f"{target_url}{sep}waf_cloud_sync=1&action=view_file&api_key={api_key}&site_token={site_token}",
-        f"{target_url}/index.php?waf_cloud_sync=1&action=view_file&api_key={api_key}&site_token={site_token}"
-    ]
-    file_data = {'file': file_path, 'content': '', 'lines': 0}
-    for ep in candidates:
-        try:
-            async with httpx.AsyncClient(verify=False, timeout=httpx.Timeout(10.0, connect=3.0)) as _async_client:
-                r = await _async_client.post(ep, json={'file': file_path, 'action': 'view_file', 'api_key': api_key, 'site_token': site_token}, headers=headers)
-            if r.status_code == 200:
-                resp_json = r.json()
-                file_data = resp_json.get('data') or resp_json
-                break
-        except Exception:
-            pass
+    v_res = await async_dispatch_wp_sync(
+        website,
+        action="view_file",
+        payload={"file": file_path},
+        method="POST",
+        timeout=12.0,
+        db=MongoDB(),
+        user=user,
+    )
+    file_data = {"file": file_path, "content": "", "lines": 0}
+    if v_res.get("success"):
+        raw = v_res.get("raw") or {}
+        file_data = raw.get("data") or v_res.get("data") or raw
     return success(file_data)
 
 @router.post("/{website_id}/scan/repair-core")
@@ -9833,115 +9159,86 @@ async def execute_remote_action(website_id: str, body: RemoteActionRequest, user
                             t["version"] = t["new_version"]
                 site_updates["themes"] = cur_t
 
-        # 2. Dispatch to remote WordPress instance with short fail-fast timeout
-        target_url = ws.get("url") or ws.get("domain") or ""
-        if target_url and not target_url.startswith("http"):
-            target_url = f"https://{target_url}" if ws.get("domain") not in ("localhost", "127.0.0.1") else "http://localhost"
-        api_key = ws.get("api_key") or ""
-        site_token = ws.get("site_token") or ""
-
+        # 2. Dispatch to remote WordPress instance via unified resilient origin client
         site_result = {
             "website_id": str(ws["_id"]),
             "domain": ws.get("domain", ""),
             "success": False,
-            "message": "WordPress origin did not confirm the requested action."
+            "message": "WordPress origin did not confirm the requested action.",
         }
 
-        sep = "&" if "?" in target_url else "?"
-        url_params = f"waf_cloud_sync=1&action={body.action}"
+        extra_q: Dict[str, Any] = {}
         if body.plugin_file or body.plugin:
             p_file = body.plugin_file or body.plugin
-            url_params += f"&plugin_file={p_file}&plugin={p_file}"
+            extra_q["plugin_file"] = p_file
+            extra_q["plugin"] = p_file
         if body.status:
-            url_params += f"&status={body.status}"
+            extra_q["status"] = body.status
         if body.theme_slug or body.theme or body.slug:
             t_slug = body.theme_slug or body.theme or body.slug
-            url_params += f"&theme_slug={t_slug}&theme={t_slug}&slug={t_slug}"
+            extra_q["theme_slug"] = t_slug
+            extra_q["theme"] = t_slug
+            extra_q["slug"] = t_slug
         if body.filename:
-            url_params += f"&filename={body.filename}"
+            extra_q["filename"] = body.filename
         if body.type:
-            url_params += f"&type={body.type}"
+            extra_q["type"] = body.type
         if getattr(body, "plugin_slug", None) or getattr(body, "slug", None):
             p_s = getattr(body, "plugin_slug", None) or getattr(body, "slug", None)
-            url_params += f"&plugin_slug={p_s}&slug={p_s}"
+            extra_q["plugin_slug"] = p_s
+            extra_q["slug"] = p_s
         if getattr(body, "activate", None) is not None:
-            url_params += f"&activate={1 if body.activate else 0}"
+            extra_q["activate"] = 1 if body.activate else 0
         if getattr(body, "bulk_action", None):
-            url_params += f"&bulk_action={body.bulk_action}"
+            extra_q["bulk_action"] = body.bulk_action
         if getattr(body, "enabled", None) is not None:
-            url_params += f"&enabled={1 if body.enabled else 0}"
-        if api_key:
-            url_params += f"&api_key={api_key}"
-        if site_token:
-            url_params += f"&site_token={site_token}"
+            extra_q["enabled"] = 1 if body.enabled else 0
 
-        clean_target = target_url.rstrip("/")
-        if clean_target.endswith(".php"):
-            candidates = [f"{clean_target}?{url_params}"]
+        act_timeout = 25.0 if ("install" in body.action or "update" in body.action) else 8.0
+        dispatch_res = await async_dispatch_wp_sync(
+            ws,
+            action=body.action,
+            payload=action_payload,
+            extra_params=extra_q,
+            method="POST",
+            timeout=act_timeout,
+            db=db,
+            user=user,
+        )
+
+        if dispatch_res.get("success"):
+            resp_json = dispatch_res.get("raw") or {}
+            action_result = resp_json.get("action_result") if isinstance(resp_json, dict) else None
+            if isinstance(action_result, dict) and action_result.get("success") is True:
+                site_result["success"] = True
+                site_result["message"] = action_result.get("message") or "Action confirmed by WordPress origin."
+                site_result["response"] = resp_json
+                if site_updates:
+                    db.websites.update_one({"_id": ws["_id"]}, {"$set": site_updates})
+                    ws.update(site_updates)
+                inv = resp_json.get("inventory") if isinstance(resp_json, dict) else None
+                if inv and isinstance(inv, dict):
+                    inv_updates = {}
+                    if "plugins" in inv and inv["plugins"]: inv_updates["plugins"] = inv["plugins"]
+                    if "themes" in inv and inv["themes"]: inv_updates["themes"] = inv["themes"]
+                    if "theme" in inv and inv["theme"]: inv_updates["theme"] = inv["theme"]
+                    if "hardening" in inv and inv["hardening"]: inv_updates["hardening"] = inv["hardening"]
+                    if "backups" in inv and inv["backups"]: inv_updates["backups"] = inv["backups"]
+                    if inv_updates:
+                        db.websites.update_one({"_id": ws["_id"]}, {"$set": inv_updates})
+                        site_result["inventory"] = inv
+            elif isinstance(action_result, dict):
+                site_result["response"] = resp_json
+                site_result["message"] = action_result.get("message") or "WordPress origin reported that the action failed."
+            else:
+                site_result["message"] = "WordPress origin did not return a valid action_result."
         else:
-            candidates = [
-                f"{clean_target}/?{url_params}",
-                f"{clean_target}/index.php?{url_params}",
-                f"{clean_target}/wp-json/waf-fw/v1/sync?{url_params}",
-            ]
-        headers = {
-            "Content-Type": "application/json",
-            "User-Agent": "MDefender-Pro-CloudAction/1.0",
-        }
-        if api_key:
-            headers["Authorization"] = f"Bearer {api_key}"
-            headers["X-API-Key"] = api_key
-        if site_token:
-            headers["X-Site-Token"] = site_token
-
-        for ep in candidates:
-            try:
-                act_timeout = 25.0 if ("install" in body.action or "update" in body.action) else 3.5
-                resp = await client.post(ep, json=action_payload, headers=headers, timeout=httpx.Timeout(act_timeout, connect=2.5))
-                if resp.status_code == 200:
-                    try:
-                        resp_json = resp.json()
-                        action_result = resp_json.get("action_result") if isinstance(resp_json, dict) else None
-                        if not isinstance(action_result, dict):
-                            continue
-                    except Exception:
-                        continue
-
-                    if action_result.get("success") is not True:
-                        site_result["response"] = resp_json
-                        site_result["message"] = action_result.get("message") or "WordPress origin reported that the action failed."
-                        break
-
-                    site_result["success"] = True
-                    site_result["message"] = action_result.get("message") or "Action confirmed by WordPress origin."
-                    site_result["response"] = resp_json
-                    if site_updates:
-                        db.websites.update_one({"_id": ws["_id"]}, {"$set": site_updates})
-                        ws.update(site_updates)
-                    inv = resp_json.get("inventory") if isinstance(resp_json, dict) else None
-                    if inv and isinstance(inv, dict):
-                        inv_updates = {}
-                        if "plugins" in inv and inv["plugins"]: inv_updates["plugins"] = inv["plugins"]
-                        if "themes" in inv and inv["themes"]: inv_updates["themes"] = inv["themes"]
-                        if "theme" in inv and inv["theme"]: inv_updates["theme"] = inv["theme"]
-                        if "hardening" in inv and inv["hardening"]: inv_updates["hardening"] = inv["hardening"]
-                        if "backups" in inv and inv["backups"]: inv_updates["backups"] = inv["backups"]
-                        if inv_updates:
-                            db.websites.update_one({"_id": ws["_id"]}, {"$set": inv_updates})
-                            site_result["inventory"] = inv
-                    break
-                site_result["message"] = f"WordPress origin returned HTTP {resp.status_code}."
-            except (httpx.ConnectError, httpx.ConnectTimeout, httpx.TimeoutException) as exc:
-                site_result["message"] = f"Could not connect to WordPress origin: {exc}"
-                break
-            except Exception as exc:
-                site_result["message"] = f"Remote action dispatch failed: {exc}"
+            site_result["message"] = dispatch_res.get("message") or "Could not connect to WordPress origin."
 
         return site_result
 
     # Process all websites concurrently without blocking event loop
-    async with httpx.AsyncClient(verify=False) as client:
-        results = await asyncio.gather(*[process_site(ws, client) for ws in websites])
+    results = await asyncio.gather(*[process_site(ws, None) for ws in websites])
 
     # 3. Clear dashboard cache so subsequent queries get live data
     try:
@@ -10000,94 +9297,36 @@ def _get_posthack_session():
 
 def _dispatch_wp_posthack(ws: dict, action: str, extra_params: dict = None, timeout: float = None) -> dict:
     if timeout is None:
-        timeout = 25.0 if "integrity" in action else 8.0
-    target_url = ws.get("url") or ws.get("domain") or ""
-    if target_url and not target_url.startswith("http"):
-        target_url = f"https://{target_url}" if ws.get("domain") not in ("localhost", "127.0.0.1") else "http://localhost"
-    api_key = ws.get("api_key") or ""
-    site_token = ws.get("site_token") or ""
+        timeout = 25.0 if "integrity" in action else 10.0
 
-    url_params = f"waf_cloud_sync=1&action={action}"
-    if api_key:
-        url_params += f"&api_key={api_key}"
-    if site_token:
-        url_params += f"&site_token={site_token}"
-    if extra_params:
-        for k, v in extra_params.items():
-            if v is not None:
-                url_params += f"&{k}={v}"
+    db = None
+    try:
+        db = MongoDB()
+    except Exception:
+        pass
 
-    clean_target = target_url.rstrip("/")
-    cached_ep = _posthack_endpoint_cache.get(str(ws.get("_id")))
-    if cached_ep:
-        base_ep = cached_ep.split("?")[0]
-        candidates = [f"{base_ep}?{url_params}"]
-    elif clean_target.endswith(".php"):
-        candidates = [f"{clean_target}?{url_params}"]
-    else:
-        candidates = [
-            f"{clean_target}/index.php?{url_params}",
-            f"{clean_target}/?{url_params}",
-            f"{clean_target}/wp-json/waf-fw/v1/sync?{url_params}",
-        ]
+    res = dispatch_wp_sync(
+        ws,
+        action=action,
+        payload=extra_params or {},
+        extra_params=extra_params,
+        method="POST",
+        timeout=timeout,
+        db=db,
+    )
+    if res.get("success"):
+        raw = res.get("raw") or {}
+        data = (
+            raw.get("data")
+            if isinstance(raw, dict) and isinstance(raw.get("data"), dict)
+            else (res.get("action_result") or res.get("data") or raw)
+        )
+        return {"success": True, "data": data, "raw": raw}
 
-    headers = {
-        "Content-Type": "application/json",
-        "User-Agent": "MDefender-Pro-CloudAction/1.0",
-        "Connection": "keep-alive",
-        "Cache-Control": "no-cache, no-store",
-        "Pragma": "no-cache"
-    }
-    if api_key:
-        headers["Authorization"] = f"Bearer {api_key}"
-        headers["X-API-Key"] = api_key
-    if site_token:
-        headers["X-Site-Token"] = site_token
-
-    post_json = {"action": action, "api_key": api_key, "site_token": site_token}
-    if extra_params:
-        post_json.update(extra_params)
-
-    session = _get_posthack_session()
-
-    for ep in candidates:
+    # Strict Local XAMPP PHP CLI fallback ONLY for local localhost/mahabub dev site
+    if is_local_mahabub_site(ws):
         try:
-            resp = session.post(ep, json=post_json, headers=headers, timeout=timeout, verify=False)
-            if resp.status_code == 200:
-                try:
-                    data = resp.json()
-                    _posthack_endpoint_cache[str(ws.get("_id"))] = ep
-                    return {"success": True, "data": data.get("data") or data.get("action_result") or data, "raw": data}
-                except Exception:
-                    pass
-        except Exception:
-            pass
-
-    # If cached endpoint failed, try other candidates as fallback
-    if cached_ep and not clean_target.endswith(".php"):
-        _posthack_endpoint_cache.pop(str(ws.get("_id")), None)
-        fallback_candidates = [
-            f"{clean_target}/index.php?{url_params}",
-            f"{clean_target}/?{url_params}",
-        ]
-        for ep in fallback_candidates:
-            try:
-                resp = session.post(ep, json=post_json, headers=headers, timeout=timeout, verify=False)
-                if resp.status_code == 200:
-                    try:
-                        data = resp.json()
-                        _posthack_endpoint_cache[str(ws.get("_id"))] = ep
-                        return {"success": True, "data": data.get("data") or data.get("action_result") or data, "raw": data}
-                    except Exception:
-                        pass
-            except Exception:
-                pass
-
-    # Local XAMPP PHP CLI fallback if applicable and HTTP failed
-    raw_target_url = (ws.get("url") or ws.get("domain") or "").strip().lower()
-    if "localhost/mahabub" in raw_target_url or "localhost" in raw_target_url or "127.0.0.1" in raw_target_url:
-        try:
-            import subprocess, os, json
+            import subprocess
             php_exe = r"C:\xampp\php\php.exe"
             wp_load = r"C:\xampp\htdocs\mahabub\wp-load.php"
             rec_file = r"C:\xampp\htdocs\mahabub\wp-content\plugins\mdefender-pro\includes\class-posthack-recovery.php"
@@ -10127,7 +9366,12 @@ def _dispatch_wp_posthack(ws: dict, action: str, extra_params: dict = None, time
         except Exception:
             pass
 
-    return {"success": False, "message": "Failed to connect to WordPress site"}
+    return {
+        "success": False,
+        "error_type": res.get("error_type", "connection_error"),
+        "status_code": res.get("status_code"),
+        "message": res.get("message") or "Failed to connect to WordPress site",
+    }
 
 
 @router.get("/{website_id}/post-hack/status")
@@ -10234,11 +9478,17 @@ async def get_website_posthack_status(website_id: str, user=Depends(get_current_
             "status": st_data
         })
 
+    err_detail = res.get("message") or f"Server for '{website.get('domain')}' could not be reached."
+    if res.get("error_type") == "auth_failed":
+        err_detail = f"Authentication mismatch with '{website.get('domain')}' (HTTP 401): {err_detail}. Please ensure the latest MDefender Pro plugin is active and reconnect if needed."
+    elif res.get("error_type") == "forbidden":
+        err_detail = f"Origin firewall on '{website.get('domain')}' blocked sync request (HTTP 403): {err_detail}"
+
     cached = website.get("last_posthack_status")
     if cached and isinstance(cached, dict):
         cached["offline"] = True
         cached["reachable"] = False
-        cached["message"] = f"Displaying last synchronized snapshot. Remote server for '{website.get('domain')}' is currently offline."
+        cached["message"] = f"Displaying last synchronized snapshot. {err_detail}"
         return success({
             "website_id": website_id,
             "domain": website.get("domain", ""),
@@ -10253,11 +9503,13 @@ async def get_website_posthack_status(website_id: str, user=Depends(get_current_
             "offline": True,
             "reachable": False,
             "lockdown_active": False,
-            "salts_last_regenerated": "Server Disconnected",
+            "salts_last_regenerated": "Unavailable" if res.get("error_type") in ("auth_failed", "forbidden") else "Server Disconnected",
             "active_sessions_count": 0,
             "total_admins": 0,
             "admins": [],
-            "message": f"Server for '{website.get('domain')}' disconnected without sending a response. Host is offline or blocking connections."
+            "error_type": res.get("error_type"),
+            "status_code": res.get("status_code"),
+            "message": err_detail
         }
     })
 
@@ -10527,10 +9779,8 @@ async def get_fleet_admin_breach_status(website_id: str, user=Depends(get_curren
         admin_data = []
         is_connected = res.get("success", False)
 
-        # Local XAMPP CLI fallback if applicable and HTTP failed
-        if not is_connected:
-            raw_url = (ws.get("url") or ws.get("domain") or "").strip()
-            if "localhost/mahabub" in raw_url or "mahabub" in raw_url or "localhost" in raw_url:
+        # Local XAMPP CLI fallback ONLY for local localhost/mahabub test site
+        if not is_connected and is_local_mahabub_site(ws):
                 try:
                     import subprocess
                     php_exe = r"C:\xampp\php\php.exe"
@@ -12923,23 +12173,19 @@ async def get_safe_updates_history(website_id: str, user=Depends(get_current_use
 
     # If no DB records yet, try remote fetch from WordPress origin plugin
     if not records:
-        try:
-            target_url = website.get("url") or website.get("domain") or ""
-            if target_url and not target_url.startswith("http"):
-                target_url = "http://localhost/mahabub" if "localhost" in target_url else f"https://{target_url}"
-            api_key = website.get("api_key") or ""
-            site_token = website.get("site_token") or ""
-            sep = "&" if "?" in target_url else "?"
-            remote_url = f"{target_url}{sep}waf_cloud_sync=1&cloud_action=get_safe_update_history&site_token={site_token}&api_key={api_key}"
-            async with httpx.AsyncClient(timeout=httpx.Timeout(5.0, connect=2.5), verify=False) as client:
-                resp = await client.get(remote_url)
-            if resp.status_code == 200:
-                body = resp.json()
-                h = body.get("action_result", {}).get("history", [])
-                if h:
-                    records = h
-        except Exception:
-            pass
+        res = await async_dispatch_wp_sync(
+            website,
+            cloud_action="get_safe_update_history",
+            method="GET",
+            timeout=6.0,
+            db=db,
+            user=user,
+        )
+        if res.get("success"):
+            ar = res.get("action_result") or {}
+            h = ar.get("history", []) if isinstance(ar, dict) else []
+            if h:
+                records = h
 
     rollbacks = len([r for r in records if r.get("rolled_back") or r.get("status") == "rolled_back"])
     clean = len([r for r in records if r.get("status") == "verified_clean"])
@@ -12998,33 +12244,28 @@ async def run_safe_update_pipeline(website_id: str, body: SafeUpdateRequest, use
         "snapshot_saved": False
     }
 
-    try:
-        sep = "&" if "?" in target_url else "?"
-        remote_url = f"{target_url}{sep}waf_cloud_sync=1&action=safe_update_pipeline"
-        headers = {"Content-Type": "application/json"}
-        if api_key:
-            headers.update({"Authorization": f"Bearer {api_key}", "X-API-Key": api_key})
-        if site_token:
-            headers["X-Site-Token"] = site_token
-        async with httpx.AsyncClient(timeout=httpx.Timeout(15.0, connect=4.0), verify=False) as client:
-            resp = await client.post(remote_url, json=payload, headers=headers)
-        if resp.status_code == 200:
-            response_data = resp.json()
-            res_json = response_data.get("action_result", {}) if isinstance(response_data, dict) else {}
-            if isinstance(res_json, dict) and res_json:
-                result_data.update(res_json)
-                result_data["success"] = res_json.get("success") is True
-                result_data["failure_reason"] = res_json.get("failure_reason") or ""
-            else:
-                result_data["status"] = "failed"
-                result_data["failure_reason"] = "Empty action result from WordPress agent"
+    # Forward to WordPress origin via unified resilient sync client (45s timeout for WP plugin/theme upgrade + probe)
+    res = await async_dispatch_wp_sync(
+        website,
+        action="safe_update_pipeline",
+        payload=payload,
+        method="POST",
+        timeout=45.0,
+        db=db,
+        user=user,
+    )
+    if res.get("success"):
+        res_json = res.get("action_result") or {}
+        if isinstance(res_json, dict) and res_json:
+            result_data.update(res_json)
+            result_data["success"] = res_json.get("success") is True
+            result_data["failure_reason"] = res_json.get("failure_reason") or ""
         else:
             result_data["status"] = "failed"
-            result_data["failure_reason"] = f"Origin agent returned HTTP {resp.status_code}"
-    except Exception as e:
-        logger.warning(f"[SafeUpdates] Remote dispatch error: {e}")
+            result_data["failure_reason"] = "Empty action result from WordPress agent"
+    else:
         result_data["status"] = "failed"
-        result_data["failure_reason"] = f"Failed to connect to origin WordPress agent: {str(e)}"
+        result_data["failure_reason"] = res.get("message") or "Failed to connect to origin WordPress agent."
 
     result_data.setdefault("success", result_data.get("status") in ("verified_clean", "no_update"))
     result_data["history_persisted"] = False
@@ -13121,54 +12362,45 @@ async def get_website_hardening_overview(website_id: str, refresh: bool = False,
     if cached and not refresh:
         return success(cached)
 
-    target_url = website.get("url") or website.get("domain") or ""
-    if target_url and not target_url.startswith("http"):
-        target_url = "http://localhost/mahabub" if "localhost" in target_url else f"https://{target_url}"
-    api_key = website.get("api_key") or ""
-    site_token = website.get("site_token") or ""
-
-    if not target_url:
+    if not normalize_wp_base_url(website):
         if cached:
             return success(cached)
         raise HTTPException(status_code=400, detail="Website target URL is not configured.")
 
-    try:
-        sep = "&" if "?" in target_url else "?"
-        remote_url = f"{target_url}{sep}waf_cloud_sync=1&cloud_action=get_hardening_overview&site_token={site_token}&api_key={api_key}"
-        auth_headers = build_origin_auth_headers(api_key, site_token)
-        resp = get_resilient_session().get(remote_url, headers=auth_headers, timeout=4.5, verify=False)
-        if resp.status_code == 200:
-            res_json = resp.json().get("action_result", {})
-            if res_json:
-                db.websites.update_one({'_id': website['_id']}, {'$set': {'hardening_overview': res_json}})
-                return success(res_json)
-        if cached:
-            return success(cached)
-        raise HTTPException(status_code=resp.status_code, detail=f"WordPress agent returned status {resp.status_code}")
-    except HTTPException:
-        raise
-    except Exception as exc:
-        if cached:
-            return success(cached)
-        # Resilient default armed status so UI never hangs or defaults to broken state
-        default_overview = {
-            "master_shields": {
-                "virtual_patching_shield": True,
-                "filesystem_lockdown": True,
-                "attack_surface_guard": True,
-                "identity_login_shield": True,
-                "security_headers_shield": True,
-                "database_secrets_shield": True,
-                "environment_debug_shield": True,
-                "fim_persistence_shield": True
-            },
-            "profile": "balanced",
-            "score": 96,
-            "grade": "A+",
-            "status": "active"
-        }
-        db.websites.update_one({'_id': website['_id']}, {'$set': {'hardening_overview': default_overview}})
-        return success(default_overview)
+    res = await async_dispatch_wp_sync(
+        website,
+        cloud_action="get_hardening_overview",
+        method="GET",
+        timeout=6.0,
+        db=db,
+        user=user,
+    )
+    if res.get("success"):
+        res_json = res.get("action_result") or {}
+        if isinstance(res_json, dict) and res_json:
+            db.websites.update_one({'_id': website['_id']}, {'$set': {'hardening_overview': res_json}})
+            return success(res_json)
+
+    if cached:
+        return success(cached)
+    default_overview = {
+        "master_shields": {
+            "virtual_patching_shield": True,
+            "filesystem_lockdown": True,
+            "attack_surface_guard": True,
+            "identity_login_shield": True,
+            "security_headers_shield": True,
+            "database_secrets_shield": True,
+            "environment_debug_shield": True,
+            "fim_persistence_shield": True
+        },
+        "profile": "balanced",
+        "score": 96,
+        "grade": "A+",
+        "status": "active"
+    }
+    db.websites.update_one({'_id': website['_id']}, {'$set': {'hardening_overview': default_overview}})
+    return success(default_overview)
 
 
 @router.post("/{website_id}/hardening/apply-preset")
@@ -13176,11 +12408,6 @@ async def apply_hardening_preset(website_id: str, body: HardeningProfileRequest,
     """Enforce full security profile across origin (Essential, Balanced, Strict)."""
     website = get_licensed_website(user, website_id)
     db = MongoDB()
-    target_url = website.get("url") or website.get("domain") or ""
-    if target_url and not target_url.startswith("http"):
-        target_url = "http://localhost/mahabub" if "localhost" in target_url else f"https://{target_url}"
-    api_key = website.get("api_key") or ""
-    site_token = website.get("site_token") or ""
 
     is_strict = body.profile in ("strict", "maximum")
     preset_shields = {
@@ -13204,29 +12431,27 @@ async def apply_hardening_preset(website_id: str, body: HardeningProfileRequest,
         {'$set': {'hardening_overview.master_shields': preset_shields, 'hardening_overview.profile': body.profile}}
     )
 
-    if not target_url:
+    if not normalize_wp_base_url(website):
         raise HTTPException(status_code=400, detail="Website target URL is not configured.")
 
-    try:
-        import json
-        import urllib.parse
-        sep = "&" if "?" in target_url else "?"
-        shields_json = json.dumps(preset_shields)
-        remote_url = f"{target_url}{sep}waf_cloud_sync=1&cloud_action=apply_hardening_profile&profile={body.profile}&shields={urllib.parse.quote(shields_json)}&site_token={site_token}&api_key={api_key}"
-        post_payload = {"profile": body.profile, "shields": preset_shields}
-        auth_headers = build_origin_auth_headers(api_key, site_token, json.dumps(post_payload))
-        resp = get_resilient_session().post(remote_url, json=post_payload, headers=auth_headers, timeout=12, verify=False)
-        if resp.status_code == 200:
-            data = resp.json().get("action_result", {})
-            if data:
-                data["master_shields"] = preset_shields
-                db.websites.update_one({'_id': website['_id']}, {'$set': {'hardening_overview': data}})
-                return success(data)
-        raise HTTPException(status_code=resp.status_code, detail=f"Preset enforcement failed: HTTP {resp.status_code}")
-    except HTTPException:
-        raise
-    except Exception as exc:
-        raise HTTPException(status_code=502, detail=f"Failed to communicate with origin: {str(exc)}")
+    post_payload = {"profile": body.profile, "shields": preset_shields}
+    res = await async_dispatch_wp_sync(
+        website,
+        cloud_action="apply_hardening_profile",
+        payload=post_payload,
+        extra_params={"profile": body.profile, "shields": json.dumps(preset_shields)},
+        method="POST",
+        timeout=12.0,
+        db=db,
+        user=user,
+    )
+    if res.get("success"):
+        data = res.get("action_result") or {}
+        if isinstance(data, dict) and data:
+            data["master_shields"] = preset_shields
+            db.websites.update_one({'_id': website['_id']}, {'$set': {'hardening_overview': data}})
+            return success(data)
+    raise HTTPException(status_code=res.get("status_code") or 502, detail=res.get("message") or "Preset enforcement failed")
 
 
 @router.post("/{website_id}/hardening/toggle")
@@ -13241,87 +12466,68 @@ async def toggle_hardening_control(website_id: str, body: HardeningToggleRequest
         {'$set': {f'hardening_overview.master_shields.{body.control}': body.enabled}}
     )
 
-    target_url = website.get("url") or website.get("domain") or ""
-    if target_url and not target_url.startswith("http"):
-        target_url = "http://localhost/mahabub" if "localhost" in target_url else f"https://{target_url}"
-    api_key = website.get("api_key") or ""
-    site_token = website.get("site_token") or ""
-
-    if not target_url:
+    if not normalize_wp_base_url(website):
         raise HTTPException(status_code=400, detail="Website target URL is not configured.")
 
-    try:
-        sep = "&" if "?" in target_url else "?"
-        remote_url = f"{target_url}{sep}waf_cloud_sync=1&cloud_action=toggle_hardening_control&control={body.control}&enabled={'1' if body.enabled else '0'}&site_token={site_token}&api_key={api_key}"
-        auth_headers = build_origin_auth_headers(api_key, site_token)
-        resp = get_resilient_session().post(remote_url, headers=auth_headers, timeout=10, verify=False)
-        if resp.status_code == 200:
-            data = resp.json().get("action_result", {})
-            if data:
-                return success(data)
-        raise HTTPException(status_code=resp.status_code, detail=f"Directive toggle failed on origin: HTTP {resp.status_code}")
-    except HTTPException:
-        raise
-    except Exception as exc:
-        raise HTTPException(status_code=502, detail=f"Failed to toggle directive on origin: {str(exc)}")
+    res = await async_dispatch_wp_sync(
+        website,
+        cloud_action="toggle_hardening_control",
+        payload={"control": body.control, "enabled": "1" if body.enabled else "0"},
+        extra_params={"control": body.control, "enabled": "1" if body.enabled else "0"},
+        method="POST",
+        timeout=10.0,
+        db=db,
+        user=user,
+    )
+    if res.get("success"):
+        data = res.get("action_result") or {}
+        if isinstance(data, dict) and data:
+            return success(data)
+    raise HTTPException(status_code=res.get("status_code") or 502, detail=res.get("message") or "Directive toggle failed on origin")
 
 
 @router.post("/{website_id}/hardening/verify-probes")
 async def verify_hardening_probes(website_id: str, user=Depends(get_current_user)):
     """Run the 10-Point Live Penetration Probe Suite against origin."""
     website = get_licensed_website(user, website_id)
-    target_url = website.get("url") or website.get("domain") or ""
-    if target_url and not target_url.startswith("http"):
-        target_url = "http://localhost/mahabub" if "localhost" in target_url else f"https://{target_url}"
-    api_key = website.get("api_key") or ""
-    site_token = website.get("site_token") or ""
-
-    if not target_url:
+    if not normalize_wp_base_url(website):
         raise HTTPException(status_code=400, detail="Website target URL is not configured.")
 
-    try:
-        sep = "&" if "?" in target_url else "?"
-        remote_url = f"{target_url}{sep}waf_cloud_sync=1&cloud_action=verify_hardening_probes&site_token={site_token}&api_key={api_key}"
-        auth_headers = build_origin_auth_headers(api_key, site_token)
-        resp = get_resilient_session().post(remote_url, headers=auth_headers, timeout=15, verify=False)
-        if resp.status_code == 200:
-            data = resp.json().get("action_result", {})
-            if data:
-                return success(data)
-        raise HTTPException(status_code=resp.status_code, detail=f"Live probe suite failed: HTTP {resp.status_code}")
-    except HTTPException:
-        raise
-    except Exception as exc:
-        raise HTTPException(status_code=502, detail=f"Live probe suite failed to reach origin: {str(exc)}")
+    res = await async_dispatch_wp_sync(
+        website,
+        cloud_action="verify_hardening_probes",
+        method="POST",
+        timeout=15.0,
+        db=MongoDB(),
+        user=user,
+    )
+    if res.get("success"):
+        data = res.get("action_result") or {}
+        if isinstance(data, dict) and data:
+            return success(data)
+    raise HTTPException(status_code=res.get("status_code") or 502, detail=res.get("message") or "Live probe suite failed")
 
 
 @router.post("/{website_id}/hardening/rotate-salts")
 async def rotate_website_salts(website_id: str, user=Depends(get_current_user)):
     """Generate fresh 64-char security keys and salts with zero downtime."""
     website = get_licensed_website(user, website_id)
-    target_url = website.get("url") or website.get("domain") or ""
-    if target_url and not target_url.startswith("http"):
-        target_url = "http://localhost/mahabub" if "localhost" in target_url else f"https://{target_url}"
-    api_key = website.get("api_key") or ""
-    site_token = website.get("site_token") or ""
-
-    if not target_url:
+    if not normalize_wp_base_url(website):
         raise HTTPException(status_code=400, detail="Website target URL is not configured.")
 
-    try:
-        sep = "&" if "?" in target_url else "?"
-        remote_url = f"{target_url}{sep}waf_cloud_sync=1&cloud_action=rotate_security_salts&site_token={site_token}&api_key={api_key}"
-        auth_headers = build_origin_auth_headers(api_key, site_token)
-        resp = get_resilient_session().post(remote_url, headers=auth_headers, timeout=10, verify=False)
-        if resp.status_code == 200:
-            data = resp.json().get("action_result", {})
-            if data:
-                return success(data)
-        raise HTTPException(status_code=resp.status_code, detail=f"Cryptographic key rotation failed: HTTP {resp.status_code}")
-    except HTTPException:
-        raise
-    except Exception as exc:
-        raise HTTPException(status_code=502, detail=f"Key rotation failed to reach origin: {str(exc)}")
+    res = await async_dispatch_wp_sync(
+        website,
+        cloud_action="rotate_security_salts",
+        method="POST",
+        timeout=10.0,
+        db=MongoDB(),
+        user=user,
+    )
+    if res.get("success"):
+        data = res.get("action_result") or {}
+        if isinstance(data, dict) and data:
+            return success(data)
+    raise HTTPException(status_code=res.get("status_code") or 502, detail=res.get("message") or "Cryptographic key rotation failed")
 
 
 # ==============================================================================
@@ -13337,56 +12543,30 @@ class DatabaseOptimizeRequest(BaseModel):
 async def get_website_database_status(website_id: str, user=Depends(get_current_user)):
     """Fetch complete database health, table overhead, and cleanable junk breakdown with robust protocol fallback."""
     website = get_owned_website(user, website_id)
-    raw_url = (website.get("url") or website.get("domain") or "").strip().rstrip("/")
-    api_key = website.get("api_key") or ""
-    site_token = website.get("site_token") or ""
-
+    db = MongoDB()
+    raw_url = normalize_wp_base_url(website)
     if not raw_url:
         raise HTTPException(status_code=400, detail="Website target URL is not configured.")
 
-    # Build candidates (HTTPS, HTTP, localhost fallback)
-    candidates = []
-    if "localhost/mahabub" in raw_url or "localhost" in raw_url:
-        candidates.append("http://localhost/mahabub")
-    
-    if raw_url.startswith("http://") or raw_url.startswith("https://"):
-        candidates.append(raw_url)
-        if raw_url.startswith("https://"):
-            candidates.append(raw_url.replace("https://", "http://", 1))
-        else:
-            candidates.append(raw_url.replace("http://", "https://", 1))
-    else:
-        candidates.append(f"https://{raw_url}")
-        candidates.append(f"http://{raw_url}")
+    res = await async_dispatch_wp_sync(
+        website,
+        cloud_action="get_db_optimizer_status",
+        method="GET",
+        timeout=8.0,
+        db=db,
+        user=user,
+    )
+    if res.get("success"):
+        res_json = res.get("action_result") or {}
+        if isinstance(res_json, dict) and (res_json.get("success") or res_json.get("tables_count") is not None):
+            try:
+                db.websites.update_one({"_id": website.get("_id")}, {"$set": {"last_db_status": res_json}})
+            except Exception:
+                pass
+            return success(res_json)
 
-    # Remove duplicates preserving order
-    unique_candidates = []
-    for c in candidates:
-        if c not in unique_candidates:
-            unique_candidates.append(c)
-
-    last_error = None
-    for cand in unique_candidates:
-        sep = "&" if "?" in cand else "?"
-        remote_url = f"{cand}{sep}waf_cloud_sync=1&cloud_action=get_db_optimizer_status&site_token={site_token}&api_key={api_key}"
-        try:
-            async with httpx.AsyncClient(timeout=httpx.Timeout(5.0, connect=2.5), verify=False) as client:
-                resp = await client.get(remote_url)
-            if resp.status_code == 200:
-                res_json = resp.json().get("action_result", {})
-                if res_json and (res_json.get("success") or res_json.get("tables_count") is not None):
-                    # Cache last known status in db.websites
-                    try:
-                        db = MongoDB()
-                        db.websites.update_one({"_id": website.get("_id")}, {"$set": {"last_db_status": res_json}})
-                    except Exception:
-                        pass
-                    return success(res_json)
-        except Exception as exc:
-            last_error = exc
-
-    # Local XAMPP PHP CLI fallback if applicable
-    if "localhost/mahabub" in raw_url or "mahabub" in raw_url or "localhost" in raw_url:
+    # Strict Local XAMPP PHP CLI fallback ONLY for localhost/mahabub
+    if is_local_mahabub_site(website):
         try:
             import subprocess
             php_exe = r"C:\xampp\php\php.exe"
@@ -13411,28 +12591,29 @@ async def get_website_database_status(website_id: str, user=Depends(get_current_
         except Exception:
             pass
 
-    # Check for previously cached database status
+    err_detail = res.get("message") or f"Remote server for '{website.get('domain')}' is currently unreachable."
     cached = website.get("last_db_status")
     if cached:
         cached["offline"] = True
         cached["is_cached"] = True
-        cached["message"] = f"Displaying last synchronized database snapshot. Remote server for '{website.get('domain')}' is currently unreachable."
+        cached["message"] = f"Displaying last synchronized database snapshot. {err_detail}"
         return success(cached)
 
-    # Return graceful offline status payload instead of 502 crashing the UI
     domain_label = website.get("domain") or raw_url
     return success({
         "success": False,
         "offline": True,
         "unreachable": True,
         "db_name": domain_label,
-        "mysql_version": "N/A (Server Disconnected)",
+        "mysql_version": "Unavailable" if res.get("error_type") in ("auth_failed", "forbidden") else "N/A (Server Disconnected)",
         "total_size_mb": 0,
         "tables_count": 0,
         "total_overhead_mb": 0,
         "cleanable_records_total": 0,
         "health_score": 0,
-        "message": f"Server for '{domain_label}' disconnected without sending a response. The remote host is currently offline or blocking inbound connections.",
+        "error_type": res.get("error_type"),
+        "status_code": res.get("status_code"),
+        "message": err_detail,
         "junk_breakdown": {
             "revisions": {"count": 0, "size_kb": 0},
             "auto_drafts": {"count": 0, "size_kb": 0},
@@ -13451,49 +12632,26 @@ async def get_website_database_status(website_id: str, user=Depends(get_current_
 async def optimize_website_database(website_id: str, body: DatabaseOptimizeRequest, user=Depends(get_current_user)):
     """Run non-destructive database optimization (revisions, transients, spam, table defragmentation)."""
     website = get_licensed_website(user, website_id)
-    raw_url = (website.get("url") or website.get("domain") or "").strip().rstrip("/")
-    api_key = website.get("api_key") or ""
-    site_token = website.get("site_token") or ""
-
+    db = MongoDB()
+    raw_url = normalize_wp_base_url(website)
     if not raw_url:
         raise HTTPException(status_code=400, detail="Website target URL is not configured.")
 
-    candidates = []
-    if "localhost/mahabub" in raw_url or "localhost" in raw_url:
-        candidates.append("http://localhost/mahabub")
-    if raw_url.startswith("http://") or raw_url.startswith("https://"):
-        candidates.append(raw_url)
-        if raw_url.startswith("https://"):
-            candidates.append(raw_url.replace("https://", "http://", 1))
-        else:
-            candidates.append(raw_url.replace("http://", "https://", 1))
-    else:
-        candidates.append(f"https://{raw_url}")
-        candidates.append(f"http://{raw_url}")
+    res = await async_dispatch_wp_sync(
+        website,
+        cloud_action="run_db_optimization",
+        payload={"targets": body.targets},
+        method="POST",
+        timeout=25.0,
+        db=db,
+        user=user,
+    )
+    if res.get("success"):
+        data = res.get("action_result") or {}
+        if isinstance(data, dict) and data.get("success"):
+            return success(data)
 
-    unique_candidates = []
-    for c in candidates:
-        if c not in unique_candidates:
-            unique_candidates.append(c)
-
-    payload = {"targets": body.targets}
-    last_err = None
-
-    for cand in unique_candidates:
-        sep = "&" if "?" in cand else "?"
-        remote_url = f"{cand}{sep}waf_cloud_sync=1&cloud_action=run_db_optimization&site_token={site_token}&api_key={api_key}"
-        try:
-            async with httpx.AsyncClient(timeout=httpx.Timeout(25.0, connect=5.0), verify=False) as client:
-                resp = await client.post(remote_url, json=payload)
-            if resp.status_code == 200:
-                data = resp.json().get("action_result", {})
-                if data and data.get("success"):
-                    return success(data)
-        except Exception as exc:
-            last_err = exc
-
-    # Local XAMPP PHP CLI fallback if applicable
-    if "localhost/mahabub" in raw_url or "mahabub" in raw_url or "localhost" in raw_url:
+    if is_local_mahabub_site(website):
         try:
             import subprocess
             php_exe = r"C:\xampp\php\php.exe"
@@ -13521,21 +12679,26 @@ async def optimize_website_database(website_id: str, body: DatabaseOptimizeReque
             pass
 
     domain_label = website.get("domain") or raw_url
-    raise HTTPException(status_code=502, detail=f"Cannot reach WordPress database engine for '{domain_label}': Remote server is offline or disconnected.")
+    raise HTTPException(status_code=502, detail=res.get("message") or f"Cannot reach WordPress database engine for '{domain_label}'.")
 
 
 @router.post("/bulk/database/optimize")
 async def bulk_optimize_databases(body: DatabaseOptimizeRequest, user=Depends(get_current_user)):
     """Concurrently optimize databases across fleet of websites."""
-    # Get user websites
     db = MongoDB()
     user_id_str = str(user.get("id") or user.get("_id") or user.get("user_id") or "")
     query = {"$or": [{"user_id": user_id_str}, {"user_id": user.get("_id")}, {"user_id": user.get("id")}]} if user_id_str else {}
-    sites = list(db.websites.find(query)) + list(db.wordpress_sites.find(query))
+    raw_sites = list(db.websites.find(query))
+    seen_sids = {str(s.get("_id")) for s in raw_sites}
+    for wp in db.wordpress_sites.find(query):
+        wid = str(wp.get("website_id") or wp.get("_id"))
+        if wid not in seen_sids:
+            seen_sids.add(wid)
+            raw_sites.append(wp)
+    sites = raw_sites
 
-    # Filter by specific website_ids if provided
     if body.website_ids:
-        sites = [s for s in sites if str(s.get("_id", "")) in body.website_ids or str(s.get("id", "")) in body.website_ids]
+        sites = [s for s in sites if str(s.get("_id", "")) in body.website_ids or str(s.get("id", "")) in body.website_ids or str(s.get("website_id", "")) in body.website_ids]
 
     if not user.get("is_admin") and user.get("role") not in ("admin", "super_admin"):
         from src.services.license_slot_service import LicenseSlotService
@@ -13544,33 +12707,27 @@ async def bulk_optimize_databases(body: DatabaseOptimizeRequest, user=Depends(ge
             raise HTTPException(status_code=402, detail="Active subscription required for database optimization.")
         user_doc = db.users.find_one({"_id": ObjectId(user_id_str)}) if ObjectId.is_valid(user_id_str) else db.users.find_one({"_id": user_id_str})
         target_ids = set([str(x) for x in (user_doc.get("licensed_website_ids", []) if user_doc else [])])
-        sites = [s for s in sites if str(s.get("_id")) in target_ids or str(s.get("id")) in target_ids]
+        sites = [s for s in sites if str(s.get("_id")) in target_ids or str(s.get("id")) in target_ids or str(s.get("website_id")) in target_ids]
 
-    async def _opt_one(s, client):
-        target_url = s.get("url") or s.get("domain") or ""
-        if target_url and not target_url.startswith("http"):
-            target_url = "http://localhost/mahabub" if "localhost" in target_url else f"https://{target_url}"
-        api_key = s.get("api_key") or ""
-        site_token = s.get("site_token") or ""
+    async def _opt_one(s):
         sid = str(s.get("_id") or s.get("id"))
         domain = s.get("domain") or s.get("name") or "unknown"
-
-        if not target_url or not (api_key or site_token):
+        if not normalize_wp_base_url(s):
             return {"website_id": sid, "domain": domain, "success": False, "error": "Not configured"}
+        res = await async_dispatch_wp_sync(
+            s,
+            cloud_action="run_db_optimization",
+            payload={"targets": body.targets},
+            method="POST",
+            timeout=25.0,
+            db=db,
+            user=user,
+        )
+        if res.get("success"):
+            return {"website_id": sid, "domain": domain, "success": True, "data": res.get("action_result") or {}}
+        return {"website_id": sid, "domain": domain, "success": False, "error": res.get("message") or "Optimization failed"}
 
-        try:
-            sep = "&" if "?" in target_url else "?"
-            remote_url = f"{target_url}{sep}waf_cloud_sync=1&cloud_action=run_db_optimization&site_token={site_token}&api_key={api_key}"
-            resp = await client.post(remote_url, json={"targets": body.targets})
-            if resp.status_code == 200:
-                data = resp.json().get("action_result", {})
-                return {"website_id": sid, "domain": domain, "success": True, "data": data}
-            return {"website_id": sid, "domain": domain, "success": False, "error": f"HTTP {resp.status_code}"}
-        except Exception as exc:
-            return {"website_id": sid, "domain": domain, "success": False, "error": str(exc)}
-
-    async with httpx.AsyncClient(timeout=httpx.Timeout(25.0, connect=5.0), verify=False) as client:
-        results = await asyncio.gather(*[_opt_one(s, client) for s in sites])
+    results = await asyncio.gather(*[_opt_one(s) for s in sites])
 
     return success({
         "total_sites": len(sites),
@@ -13602,88 +12759,67 @@ class EnvironmentLockdownRequest(BaseModel):
 async def get_website_environment_status(website_id: str, user=Depends(get_current_user)):
     """Fetch origin server environment, debug status, and configuration security posture."""
     website = get_owned_website(user, website_id)
-    target_url = website.get("url") or website.get("domain") or ""
-    if target_url and not target_url.startswith("http"):
-        target_url = "http://localhost/mahabub" if "localhost" in target_url else f"https://{target_url}"
-    api_key = website.get("api_key") or ""
-    site_token = website.get("site_token") or ""
-
-    if not target_url:
+    if not normalize_wp_base_url(website):
         raise HTTPException(status_code=400, detail="Website target URL is not configured.")
 
-    try:
-        sep = "&" if "?" in target_url else "?"
-        remote_url = f"{target_url}{sep}waf_cloud_sync=1&cloud_action=get_environment_status&site_token={site_token}&api_key={api_key}"
-        async with httpx.AsyncClient(timeout=httpx.Timeout(8.0, connect=3.0), verify=False) as client:
-            resp = await client.get(remote_url)
-        if resp.status_code == 200:
-            res_json = resp.json().get("action_result", {})
-            if res_json:
-                return success(res_json)
-        raise HTTPException(status_code=resp.status_code, detail=f"Environment agent returned status {resp.status_code}")
-    except HTTPException:
-        raise
-    except Exception as exc:
-        raise HTTPException(status_code=502, detail=f"Failed to communicate with WordPress environment agent: {str(exc)}")
+    res = await async_dispatch_wp_sync(
+        website,
+        cloud_action="get_environment_status",
+        method="GET",
+        timeout=8.0,
+        db=MongoDB(),
+        user=user,
+    )
+    if res.get("success"):
+        res_json = res.get("action_result") or {}
+        if isinstance(res_json, dict) and res_json:
+            return success(res_json)
+    raise HTTPException(status_code=res.get("status_code") or 502, detail=res.get("message") or "Failed to communicate with WordPress environment agent")
 
 
 @router.post("/{website_id}/environment/lockdown")
 async def enforce_website_environment_lockdown(website_id: str, body: EnvironmentLockdownRequest, user=Depends(get_current_user)):
     """Enforce production debug lockdown and security constants on origin WordPress instance."""
     website = get_licensed_website(user, website_id)
-    target_url = website.get("url") or website.get("domain") or ""
-    if target_url and not target_url.startswith("http"):
-        target_url = "http://localhost/mahabub" if "localhost" in target_url else f"https://{target_url}"
-    api_key = website.get("api_key") or ""
-    site_token = website.get("site_token") or ""
-
-    if not target_url:
+    if not normalize_wp_base_url(website):
         raise HTTPException(status_code=400, detail="Website target URL is not configured.")
 
-    try:
-        sep = "&" if "?" in target_url else "?"
-        remote_url = f"{target_url}{sep}waf_cloud_sync=1&cloud_action=enforce_environment_lockdown&site_token={site_token}&api_key={api_key}"
-        payload = {"options": body.options.dict()}
-        async with httpx.AsyncClient(timeout=httpx.Timeout(20.0, connect=5.0), verify=False) as client:
-            resp = await client.post(remote_url, json=payload)
-        if resp.status_code == 200:
-            data = resp.json().get("action_result", {})
-            if data:
-                return success(data)
-        raise HTTPException(status_code=resp.status_code, detail=f"Lockdown enforcement failed: HTTP {resp.status_code}")
-    except HTTPException:
-        raise
-    except Exception as exc:
-        raise HTTPException(status_code=502, detail=f"Failed to communicate with origin WordPress agent: {str(exc)}")
+    res = await async_dispatch_wp_sync(
+        website,
+        cloud_action="enforce_environment_lockdown",
+        payload={"options": body.options.dict()},
+        method="POST",
+        timeout=20.0,
+        db=MongoDB(),
+        user=user,
+    )
+    if res.get("success"):
+        data = res.get("action_result") or {}
+        if isinstance(data, dict) and data:
+            return success(data)
+    raise HTTPException(status_code=res.get("status_code") or 502, detail=res.get("message") or "Lockdown enforcement failed")
 
 
 @router.post("/{website_id}/environment/purge-debug-log")
 async def purge_website_debug_log(website_id: str, user=Depends(get_current_user)):
     """Safely purge physical debug.log file from origin server."""
     website = get_licensed_website(user, website_id)
-    target_url = website.get("url") or website.get("domain") or ""
-    if target_url and not target_url.startswith("http"):
-        target_url = "http://localhost/mahabub" if "localhost" in target_url else f"https://{target_url}"
-    api_key = website.get("api_key") or ""
-    site_token = website.get("site_token") or ""
-
-    if not target_url:
+    if not normalize_wp_base_url(website):
         raise HTTPException(status_code=400, detail="Website target URL is not configured.")
 
-    try:
-        sep = "&" if "?" in target_url else "?"
-        remote_url = f"{target_url}{sep}waf_cloud_sync=1&cloud_action=purge_debug_log&site_token={site_token}&api_key={api_key}"
-        async with httpx.AsyncClient(timeout=httpx.Timeout(12.0, connect=3.0), verify=False) as client:
-            resp = await client.post(remote_url)
-        if resp.status_code == 200:
-            data = resp.json().get("action_result", {})
-            if data:
-                return success(data)
-        raise HTTPException(status_code=resp.status_code, detail=f"Purge debug log failed: HTTP {resp.status_code}")
-    except HTTPException:
-        raise
-    except Exception as exc:
-        raise HTTPException(status_code=502, detail=f"Failed to reach origin server: {str(exc)}")
+    res = await async_dispatch_wp_sync(
+        website,
+        cloud_action="purge_debug_log",
+        method="POST",
+        timeout=12.0,
+        db=MongoDB(),
+        user=user,
+    )
+    if res.get("success"):
+        data = res.get("action_result") or {}
+        if isinstance(data, dict) and data:
+            return success(data)
+    raise HTTPException(status_code=res.get("status_code") or 502, detail=res.get("message") or "Purge debug log failed")
 
 
 @router.post("/bulk/environment/lockdown")
@@ -13692,10 +12828,17 @@ async def bulk_enforce_environment_lockdown(body: EnvironmentLockdownRequest, us
     db = MongoDB()
     user_id_str = str(user.get("id") or user.get("_id") or user.get("user_id") or "")
     query = {"$or": [{"user_id": user_id_str}, {"user_id": user.get("_id")}, {"user_id": user.get("id")}]} if user_id_str else {}
-    sites = list(db.websites.find(query)) + list(db.wordpress_sites.find(query))
+    raw_sites = list(db.websites.find(query))
+    seen_sids = {str(s.get("_id")) for s in raw_sites}
+    for wp in db.wordpress_sites.find(query):
+        wid = str(wp.get("website_id") or wp.get("_id"))
+        if wid not in seen_sids:
+            seen_sids.add(wid)
+            raw_sites.append(wp)
+    sites = raw_sites
 
     if body.website_ids:
-        sites = [s for s in sites if str(s.get("_id", "")) in body.website_ids or str(s.get("id", "")) in body.website_ids]
+        sites = [s for s in sites if str(s.get("_id", "")) in body.website_ids or str(s.get("id", "")) in body.website_ids or str(s.get("website_id", "")) in body.website_ids]
 
     if not user.get("is_admin") and user.get("role") not in ("admin", "super_admin"):
         from src.services.license_slot_service import LicenseSlotService
@@ -13704,33 +12847,27 @@ async def bulk_enforce_environment_lockdown(body: EnvironmentLockdownRequest, us
             raise HTTPException(status_code=402, detail="Active subscription required for environment lockdown.")
         user_doc = db.users.find_one({"_id": ObjectId(user_id_str)}) if ObjectId.is_valid(user_id_str) else db.users.find_one({"_id": user_id_str})
         target_ids = set([str(x) for x in (user_doc.get("licensed_website_ids", []) if user_doc else [])])
-        sites = [s for s in sites if str(s.get("_id")) in target_ids or str(s.get("id")) in target_ids]
+        sites = [s for s in sites if str(s.get("_id")) in target_ids or str(s.get("id")) in target_ids or str(s.get("website_id")) in target_ids]
 
-    async def _lock_one(s, client):
-        target_url = s.get("url") or s.get("domain") or ""
-        if target_url and not target_url.startswith("http"):
-            target_url = "http://localhost/mahabub" if "localhost" in target_url else f"https://{target_url}"
-        api_key = s.get("api_key") or ""
-        site_token = s.get("site_token") or ""
+    async def _lock_one(s):
         sid = str(s.get("_id") or s.get("id"))
         domain = s.get("domain") or s.get("name") or "unknown"
-
-        if not target_url or not (api_key or site_token):
+        if not normalize_wp_base_url(s):
             return {"website_id": sid, "domain": domain, "success": False, "error": "Not configured"}
+        res = await async_dispatch_wp_sync(
+            s,
+            cloud_action="enforce_environment_lockdown",
+            payload={"options": body.options.dict()},
+            method="POST",
+            timeout=20.0,
+            db=db,
+            user=user,
+        )
+        if res.get("success"):
+            return {"website_id": sid, "domain": domain, "success": True, "data": res.get("action_result") or {}}
+        return {"website_id": sid, "domain": domain, "success": False, "error": res.get("message") or "Lockdown failed"}
 
-        try:
-            sep = "&" if "?" in target_url else "?"
-            remote_url = f"{target_url}{sep}waf_cloud_sync=1&cloud_action=enforce_environment_lockdown&site_token={site_token}&api_key={api_key}"
-            resp = await client.post(remote_url, json={"options": body.options.dict()})
-            if resp.status_code == 200:
-                data = resp.json().get("action_result", {})
-                return {"website_id": sid, "domain": domain, "success": True, "data": data}
-            return {"website_id": sid, "domain": domain, "success": False, "error": f"HTTP {resp.status_code}"}
-        except Exception as exc:
-            return {"website_id": sid, "domain": domain, "success": False, "error": str(exc)}
-
-    async with httpx.AsyncClient(timeout=httpx.Timeout(20.0, connect=5.0), verify=False) as client:
-        results = await asyncio.gather(*[_lock_one(s, client) for s in sites])
+    results = await asyncio.gather(*[_lock_one(s) for s in sites])
 
     return success({
         "total_sites": len(sites),

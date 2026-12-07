@@ -3,6 +3,7 @@ from src.engine.rule_engine import RuleEngine
 from src.services.password_service import PasswordService
 from src.services.email_service import EmailService
 from src.utils.api_key import generate_api_key, mask_api_key
+from src.utils.wp_origin_client import dispatch_wp_sync, is_unreachable_placeholder
 from datetime import datetime, timedelta, timezone
 from bson import ObjectId
 import re
@@ -938,43 +939,28 @@ class UserAPI:
         return {'status': 'success', 'message': 'Password changed successfully'}
 
     def _sync_single_site_telemetry(self, site_info, today):
-        site_url = site_info.get('url') or (f"http://{site_info.get('domain')}" if site_info.get('domain') else '')
-        site_key = site_info.get('api_key') or ''
-        if not site_url or not site_key:
-            return None
-        # Skip paused or internal dummy sites to prevent connection timeouts
         if site_info.get('status') in ('paused', 'disconnected', 'deleted'):
             return None
-        _UNREACHABLE_SUFFIXES = ('.local', '.internal', '.example.com', '.test', '.invalid')
-        domain_part = site_url.replace('http://', '').replace('https://', '').split('/')[0].split(':')[0]
-        if any(domain_part.endswith(sfx) for sfx in _UNREACHABLE_SUFFIXES):
+        if is_unreachable_placeholder(site_info):
             return None
         try:
-            import requests as _req
-            import urllib3
-            urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
-            sync_url = f"{site_url.rstrip('/')}/?waf_cloud_sync=1&action=get_stats"
-            headers = {
-                'Authorization': f'Bearer {site_key}',
-                'X-API-Key': site_key,
-                'User-Agent': 'MDefender-Cloud/2.0'
-            }
-            resp = None
-            try:
-                resp = _req.get(sync_url, headers=headers, timeout=0.8, verify=False)
-            except Exception:
-                pass
-
-            if resp and resp.status_code == 200:
-                data = resp.json()
-                st = data.get('action_result') or data.get('stats') or {}
+            res = dispatch_wp_sync(
+                site_info,
+                action='get_stats',
+                method='GET',
+                timeout=4.5,
+                db=self.db,
+            )
+            if res.get('success'):
+                data = res.get('raw') or {}
+                st = res.get('action_result') or (data.get('stats') if isinstance(data, dict) else None) or {}
                 if st and isinstance(st, dict):
                     tot = int(st.get('total_requests', 0))
                     blk = int(st.get('total_blocked', 0) or st.get('requests_blocked', 0) or 0)
                     today_cnt = int(st.get('requests_today', 0))
                     today_blk = int(st.get('blocked_today', 0))
 
-                    w_target_id = site_info.get('id')
+                    w_target_id = site_info.get('id') or site_info.get('_id')
                     w_c = [{"_id": w_target_id}]
                     if ObjectId.is_valid(str(w_target_id)):
                         w_c.append({"_id": ObjectId(str(w_target_id))})
@@ -1297,6 +1283,8 @@ class UserAPI:
                 'status': w.get('status', 'active'),
                 'added_at': added_at_val,
                 'api_key': site_key,
+                'site_token': w.get('site_token') or wp_conn.get('raw_site_token') or '',
+                'user_id': str(w.get('user_id') or user_id_str),
                 'requests_today': w.get('requests_today', 0) or 0,
                 'blocked_today': w.get('blocked_today', 0) or 0,
                 'total_requests': w.get('total_requests', 0) or 0,
@@ -1801,15 +1789,7 @@ class UserAPI:
 
             # 2. Query the WordPress plugin directly for authentic local logs without loading the central MongoDB database!
             if target_site and (target_site.get('url') or target_site.get('domain')):
-                raw_url = str(target_site.get('url') or target_site.get('domain') or '').strip().rstrip('/')
-                site_url = ('https://' + raw_url) if not raw_url.startswith(('http://', 'https://')) else raw_url
-                site_key = target_site.get('api_key') or ''
-                site_token = target_site.get('site_token') or site_key
                 try:
-                    import requests
-                    import urllib3
-                    urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
-                    remote_url = f"{site_url}/?waf_cloud_sync=1&action=get_logs&api_key={site_key}&site_token={site_token}"
                     req_params = {
                         'page': page,
                         'limit': per_page,
@@ -1821,24 +1801,17 @@ class UserAPI:
                         'date_from': date_from,
                         'date_to': date_to
                     }
-                    headers = {
-                        'Authorization': f'Bearer {site_key}',
-                        'X-API-Key': site_key,
-                        'X-Site-Token': site_token,
-                        'User-Agent': 'MDefender-Pro-CloudAction/1.0'
-                    }
-                    resp = None
-                    for attempt_proto in (['https://', 'http://'] if not raw_url.startswith(('http://', 'https://')) else ([site_url.split('://')[0] + '://', 'http://' if site_url.startswith('https://') else 'https://'])):
-                        try:
-                            clean_base = raw_url.replace('https://', '').replace('http://', '').strip('/')
-                            test_url = f"{attempt_proto}{clean_base}/?waf_cloud_sync=1&action=get_logs&api_key={site_key}&site_token={site_token}"
-                            resp = requests.get(test_url, params=req_params, headers=headers, timeout=(2.0, 5.0), verify=False)
-                            if resp and resp.status_code == 200:
-                                break
-                        except Exception:
-                            continue
-                    if resp and resp.status_code == 200:
-                        r_data = resp.json()
+                    wp_res = dispatch_wp_sync(
+                        target_site,
+                        action='get_logs',
+                        method='GET',
+                        extra_params=req_params,
+                        timeout=6.0,
+                        db=self.db,
+                        user=user,
+                    )
+                    if wp_res.get('success'):
+                        r_data = wp_res.get('raw') or wp_res.get('data') or {}
                         if isinstance(r_data, dict) and 'logs' in r_data and isinstance(r_data['logs'], list):
                             norm_logs = []
                             for idx, rl in enumerate(r_data['logs']):
@@ -1919,12 +1892,8 @@ class UserAPI:
                 total_remote_ips = 0
 
                 def fetch_single_site_logs(site):
-                    raw_url = str(site.get('url') or site.get('domain') or '').strip().rstrip('/')
-                    site_url = ('https://' + raw_url) if not raw_url.startswith(('http://', 'https://')) else raw_url
-                    site_key = site.get('api_key') or ''
                     domain_name = site.get('domain') or site.get('name') or 'localhost'
                     try:
-                        remote_url = f"{site_url}/?waf_cloud_sync=1&action=get_logs&api_key={site_key}&site_token={site_key}"
                         req_params = {
                             'page': 1,
                             'limit': 500,
@@ -1936,23 +1905,17 @@ class UserAPI:
                             'date_from': date_from,
                             'date_to': date_to
                         }
-                        headers = {
-                            'Authorization': f'Bearer {site_key}',
-                            'X-API-Key': site_key,
-                            'User-Agent': 'MDefender-Pro-CloudAction/1.0'
-                        }
-                        resp = None
-                        for attempt_proto in (['https://', 'http://'] if not raw_url.startswith(('http://', 'https://')) else ([site_url.split('://')[0] + '://', 'http://' if site_url.startswith('https://') else 'https://'])):
-                            try:
-                                clean_base = raw_url.replace('https://', '').replace('http://', '').strip('/')
-                                test_url = f"{attempt_proto}{clean_base}/?waf_cloud_sync=1&action=get_logs&api_key={site_key}&site_token={site_key}"
-                                resp = requests.get(test_url, params=req_params, headers=headers, timeout=(2.0, 5.0), verify=False)
-                                if resp and resp.status_code == 200:
-                                    break
-                            except Exception:
-                                continue
-                        if resp and resp.status_code == 200:
-                            data = resp.json()
+                        wp_res = dispatch_wp_sync(
+                            site,
+                            action='get_logs',
+                            method='GET',
+                            extra_params=req_params,
+                            timeout=6.0,
+                            db=self.db,
+                            user=user,
+                        )
+                        if wp_res.get('success'):
+                            data = wp_res.get('raw') or wp_res.get('data') or {}
                             logs_list = data.get('logs', []) if isinstance(data, dict) else []
                             s_id = str(site.get('_id', site.get('id', '')))
                             site_total = _parse_remote_count(data.get('total'))
@@ -2428,59 +2391,44 @@ class UserAPI:
                         wp_targets.append(s)
 
             remote_cleaned = 0
-            import requests
-            import urllib3
-            urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
             for target in wp_targets:
-                raw_u = str(target.get('url') or target.get('domain') or '').strip().rstrip('/')
-                s_key = target.get('api_key') or ''
-                s_token = target.get('site_token') or s_key
-                if raw_u and s_key:
-                    s_url = ('https://' + raw_u) if not raw_u.startswith(('http://', 'https://')) else raw_u
-                    clean_endpoint = f"{s_url.rstrip('/')}/?waf_cloud_sync=1&action=clear_logs&api_key={s_key}&site_token={s_token}"
-                    headers = {
-                        'Authorization': f'Bearer {s_key}',
-                        'X-API-Key': s_key,
-                        'X-Site-Token': s_token,
-                        'User-Agent': 'MDefender-Cloud/2.0'
-                    }
-                    clean_payload = {
-                        'days': days_param,
-                        'type': stat_type,
-                        'action': 'clear_logs',
-                        'api_key': s_key,
-                        'site_token': s_token
-                    }
-                    try:
-                        cr = None
-                        try:
-                            cr = requests.post(clean_endpoint, json=clean_payload, headers=headers, timeout=2.5, verify=False)
-                        except Exception:
-                            if s_url.startswith('https://'):
-                                clean_host = raw_u.replace('https://', '').replace('http://', '')
-                                cr = requests.post(f"http://{clean_host}/?waf_cloud_sync=1&action=clear_logs&api_key={s_key}&site_token={s_token}", json=clean_payload, headers=headers, timeout=2.5, verify=False)
-                        if cr and cr.status_code == 200:
-                            remote_cleaned += 1
-                            # Update target site counters immediately
-                            set_zero = {}
-                            if stat_type == 'total_requests':
-                                set_zero['total_requests'] = 0
-                                set_zero['requests_today'] = 0
-                            elif stat_type == 'total_blocked':
-                                set_zero['total_blocked'] = 0
-                                set_zero['blocked_today'] = 0
-                            elif stat_type == 'requests_today' or days_param == 'today':
-                                set_zero['requests_today'] = 0
-                                set_zero['blocked_today'] = 0
-                            else:
-                                set_zero['total_requests'] = 0
-                                set_zero['total_blocked'] = 0
-                                set_zero['requests_today'] = 0
-                                set_zero['blocked_today'] = 0
-                            if set_zero:
-                                self.db.websites.update_one({'_id': target['_id']}, {'$set': set_zero})
-                    except Exception as e:
-                        print(f"[Remote Log Purge] Error reaching {s_url}: {e}")
+                clean_payload = {
+                    'days': days_param,
+                    'type': stat_type,
+                    'action': 'clear_logs',
+                }
+                try:
+                    c_res = dispatch_wp_sync(
+                        target,
+                        action='clear_logs',
+                        payload=clean_payload,
+                        extra_params={'days': days_param, 'type': stat_type},
+                        method='POST',
+                        timeout=5.0,
+                        db=self.db,
+                        user=user,
+                    )
+                    if c_res.get('success'):
+                        remote_cleaned += 1
+                        set_zero = {}
+                        if stat_type == 'total_requests':
+                            set_zero['total_requests'] = 0
+                            set_zero['requests_today'] = 0
+                        elif stat_type == 'total_blocked':
+                            set_zero['total_blocked'] = 0
+                            set_zero['blocked_today'] = 0
+                        elif stat_type == 'requests_today' or days_param == 'today':
+                            set_zero['requests_today'] = 0
+                            set_zero['blocked_today'] = 0
+                        else:
+                            set_zero['total_requests'] = 0
+                            set_zero['total_blocked'] = 0
+                            set_zero['requests_today'] = 0
+                            set_zero['blocked_today'] = 0
+                        if set_zero:
+                            self.db.websites.update_one({'_id': target['_id']}, {'$set': set_zero})
+                except Exception as e:
+                    print(f"[Remote Log Purge] Error reaching {target.get('domain')}: {e}")
 
             msg_suffix = f" and remotely purged local database on {remote_cleaned} connected WordPress site(s)." if remote_cleaned > 0 else "."
             return {

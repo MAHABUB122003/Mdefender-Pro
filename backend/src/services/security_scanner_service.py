@@ -775,11 +775,18 @@ class SecurityScannerService:
                         auth_headers["X-Site-Token"] = site_token
 
                     try:
-                        from src.utils.resilient_client import get_resilient_session
-                        h_resp = get_resilient_session().post(h_url, headers=auth_headers, timeout=5.0, verify=False)
-                        if h_resp.status_code == 200:
-                            h_data = h_resp.json().get("action_result", {})
-                            master_shields = h_data.get("master_shields") or {}
+                        from src.utils.wp_origin_client import dispatch_wp_sync
+                        h_res = dispatch_wp_sync(
+                            site_doc,
+                            cloud_action="get_hardening_overview",
+                            method="POST",
+                            timeout=6.0,
+                            db=mongo,
+                        )
+                        if h_res.get("success"):
+                            h_data = h_res.get("action_result") or {}
+                            if isinstance(h_data, dict):
+                                master_shields = h_data.get("master_shields") or {}
                     except Exception:
                         pass
 

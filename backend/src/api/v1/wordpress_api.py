@@ -1706,53 +1706,7 @@ def push_instant_sync_to_wordpress(user_id=None, website_id=None, wait=False):
 
                 try:
 
-                    headers = {
-
-                        "Content-Type": "application/json",
-
-                        "User-Agent": "MDefender-Pro-CloudSync/1.0",
-
-                    }
-
-                    if api_key:
-
-                        headers["Authorization"] = f"Bearer {api_key}"
-
-                        headers["X-API-Key"] = api_key
-
-                    if site_token:
-
-                        headers["X-Site-Token"] = site_token
-
-
-
-                    sep = "&" if "?" in clean_url else "?"
-
-                    url_params = "waf_cloud_sync=1"
-
-                    if api_key:
-
-                        url_params += f"&api_key={api_key}"
-
-                    if site_token:
-
-                        url_params += f"&site_token={site_token}"
-
-
-
-                    candidate_endpoints = [
-
-                        f"{clean_url}/wp-json/waf-fw/v1/sync?{url_params}",
-
-                        f"{clean_url}/?rest_route=/waf-fw/v1/sync&{url_params}",
-
-                        f"{clean_url}{sep}{url_params}",
-
-                        f"{clean_url}/index.php?{url_params}",
-
-                    ]
-
-
+                    from src.utils.wp_origin_client import dispatch_wp_sync
 
                     # Match site-specific custom login slug, rate limit, and security policies to prevent cross-site slug pollution
                     target_payload = dict(sync_payload)
@@ -1794,7 +1748,6 @@ def push_instant_sync_to_wordpress(user_id=None, website_id=None, wait=False):
                             target_config["rate_limit_action"] = str(target_ws.get("rate_limit_action"))
                         if "under_attack_mode" in target_ws:
                             target_config["under_attack_mode"] = bool(target_ws.get("under_attack_mode"))
-                        # Site-specific 2FA enforcement isolation
                         if "two_factor_enabled" in target_ws or "login_two_factor" in target_ws:
                             site_2fa = bool(target_ws.get("two_factor_enabled", target_ws.get("login_two_factor", False)))
                             target_config["two_factor_enabled"] = site_2fa
@@ -1805,77 +1758,20 @@ def push_instant_sync_to_wordpress(user_id=None, website_id=None, wait=False):
                                 target_config["two_factor_recovery_codes"] = target_ws.get("two_factor_recovery_codes")
                     target_payload["config"] = target_config
 
-                    # Cryptographic HMAC-SHA256 signature generation (Zero-Trust Standard)
-                    try:
-                        import hmac
-                        import hashlib
-                        import time
-                        import uuid
-                        ts_str = str(int(time.time()))
-                        nonce_str = uuid.uuid4().hex
-                        raw_json_str = json.dumps(target_payload, separators=(',', ':'))
-                        signing_key = (api_key or site_token or "mdefender_default_sync").encode('utf-8')
-                        msg_to_sign = f"{ts_str}.{nonce_str}.{raw_json_str}".encode('utf-8')
-                        hmac_sig = hmac.new(signing_key, msg_to_sign, hashlib.sha256).hexdigest()
-                        headers["X-MDefender-Timestamp"] = ts_str
-                        headers["X-MDefender-Nonce"] = nonce_str
-                        headers["X-MDefender-Signature"] = hmac_sig
-                    except Exception:
-                        pass
+                    site_obj = dict(target_ws or {})
+                    site_obj.setdefault("url", clean_url)
+                    if api_key and not site_obj.get("api_key"):
+                        site_obj["api_key"] = api_key
+                    if site_token and not site_obj.get("site_token"):
+                        site_obj["site_token"] = site_token
 
-                    for target_ep in candidate_endpoints:
-
-                        try:
-
-                            resp = requests.post(
-
-                                target_ep,
-
-                                json=target_payload,
-
-                                headers=headers,
-
-                                timeout=4.0,
-
-                                verify=False,
-
-                                allow_redirects=True
-
-                            )
-
-                            if resp.status_code == 200:
-
-                                return
-
-                        except Exception:
-
-                            pass
-
-
-
-                    # Fallback GET notification
-
-                    fallback_ep = f"{clean_url}{sep}{url_params}"
-
-                    try:
-
-                        requests.get(
-
-                            fallback_ep,
-
-                            headers=headers,
-
-                            timeout=2.5,
-
-                            verify=False,
-
-                            allow_redirects=True
-
-                        )
-
-                    except Exception:
-
-                        pass
+                    dispatch_wp_sync(
+                        site_obj,
+                        payload=target_payload,
+                        method="POST",
+                        timeout=6.0,
+                        db=db,
+                    )
 
                 except Exception:
 

@@ -846,6 +846,8 @@ function waf_fw_handle_cloud_sync_webhook() {
         $raw_auth = $_REQUEST['api_key'] ?? $_REQUEST['key'] ?? $_SERVER['HTTP_AUTHORIZATION'] ?? $_SERVER['HTTP_X_API_KEY'] ?? ($pushed_data['api_key'] ?? '');
         $api_key = trim(str_ireplace('Bearer ', '', sanitize_text_field($raw_auth)));
         $stored_key = trim((string) get_option('waf_fw_ml_api_key', get_option('waf_fw_api_key', '')));
+        $stored_alt_key = trim((string) get_option('waf_fw_api_key', ''));
+        $stored_site_key = trim((string) get_option('waf_fw_site_api_key', ''));
 
         $remote_ip = $_SERVER['REMOTE_ADDR'] ?? '';
         $is_local_req = in_array($remote_ip, ['127.0.0.1', '::1', 'localhost', '0.0.0.0'], true) ||
@@ -863,7 +865,7 @@ function waf_fw_handle_cloud_sync_webhook() {
                 $nonce_cache_key = 'waf_fw_nonce_' . substr(preg_replace('/[^a-zA-Z0-9]/', '', $incoming_nonce), 0, 32);
                 if (!get_transient($nonce_cache_key)) {
                     set_transient($nonce_cache_key, 1, 360);
-                    $candidate_secrets = array_filter([$stored_key, $stored_token, $api_key, $token]);
+                    $candidate_secrets = array_unique(array_filter([$stored_key, $stored_alt_key, $stored_site_key, $stored_token]));
                     foreach ($candidate_secrets as $secret) {
                         $expected_hmac = hash_hmac('sha256', $incoming_ts . '.' . $incoming_nonce . '.' . $raw_body, $secret);
                         if (hash_equals($expected_hmac, $incoming_sig)) {
@@ -878,7 +880,10 @@ function waf_fw_handle_cloud_sync_webhook() {
         $is_admin = function_exists('current_user_can') && current_user_can('manage_options');
         $valid_incoming_key = !empty($api_key) && strlen($api_key) >= 32;
         $valid_incoming_token = !empty($token) && strlen($token) >= 16;
-        $key_unconfigured = empty($stored_key) || strlen($stored_key) < 16;
+        $key_unconfigured = (empty($stored_key) || strlen($stored_key) < 16)
+            && (empty($stored_alt_key) || strlen($stored_alt_key) < 16)
+            && (empty($stored_site_key) || strlen($stored_site_key) < 16)
+            && (empty($stored_token) || strlen($stored_token) < 16);
 
         // Strict Marketplace Security: If unconfigured, incoming requests MUST NEVER auto-pair or auto-connect.
         // A site can only be connected via explicit manual setup by an administrator in WordPress Admin.
@@ -892,7 +897,15 @@ function waf_fw_handle_cloud_sync_webhook() {
         }
 
         // Resilient Multi-Key & Token Verification for already-connected sites
-        $matches_key = !empty($stored_key) && !empty($api_key) && (hash_equals($stored_key, $api_key) || strpos($stored_key, $api_key) !== false || hash_equals($api_key, $stored_key));
+        $matches_key = false;
+        if (!empty($api_key)) {
+            foreach (array_unique(array_filter([$stored_key, $stored_alt_key, $stored_site_key])) as $k_cand) {
+                if (hash_equals($k_cand, $api_key)) {
+                    $matches_key = true;
+                    break;
+                }
+            }
+        }
         $matches_token = !empty($stored_token) && !empty($token) && (hash_equals($stored_token, $token) || strcasecmp($stored_token, $token) === 0);
         $matches_constant = defined('MDEFENDER_API_KEY') && !empty($api_key) && hash_equals(MDEFENDER_API_KEY, $api_key);
 
@@ -1223,14 +1236,14 @@ function waf_fw_handle_cloud_sync_webhook() {
                     WAF_FW_Engine::instance()->export_fast_cache();
                 }
             } else {
-                $action_candidate = sanitize_text_field($_REQUEST['action'] ?? $pushed_data['action'] ?? '');
+                $action_candidate = sanitize_text_field($_REQUEST['cloud_action'] ?? $pushed_data['cloud_action'] ?? $_REQUEST['action'] ?? $pushed_data['action'] ?? '');
                 if (empty($action_candidate)) {
                     waf_fw_sync_cloud_blacklist_fast(true);
                 }
             }
 
             // Handle remote fleet management actions
-            $action = sanitize_text_field($_REQUEST['cloud_action'] ?? $_REQUEST['action'] ?? $pushed_data['action'] ?? '');
+            $action = sanitize_text_field($_REQUEST['cloud_action'] ?? $pushed_data['cloud_action'] ?? $_REQUEST['action'] ?? $pushed_data['action'] ?? '');
             $action_result = null;
 
             if ($action === 'delete_country_block' || $action === 'remove_country_block') {
@@ -3761,29 +3774,39 @@ function waf_fw_handle_cloud_sync_webhook() {
                     'top_attackers' => $dash_data['top_attackers'] ?? [],
                     'recent_logs' => $dash_data['recent_logs'] ?? [],
                     'security_score' => $dash_data['security_score'] ?? 100,
+                    'login_gateway' => [
+                        'custom_login_slug' => (string) get_option('waf_harden_login_rename', get_option('waf_custom_login_slug', '')),
+                        'hide_login_url' => get_option('waf_harden_hide_login_url', get_option('waf_hide_login_url', 'no')) === 'yes',
+                        'login_redirect_type' => (string) get_option('waf_harden_login_redirect_type', '404'),
+                        'admin_ip_whitelist' => array_values(array_filter(array_map('trim', preg_split('/[,\r\n]+/', (string) get_option('waf_harden_admin_whitelist', ''))))),
+                        'admin_ip_whitelist_enabled' => get_option('waf_harden_admin_ip_enabled', 'disabled') === 'enabled',
+                    ],
                 ];
             }
 
-            // Always calculate latest live local stats from WAF_FW_Logger
-            $logger = class_exists('WAF_FW_Logger') ? WAF_FW_Logger::instance() : null;
-            $dash_data = $logger ? $logger->get_dashboard_data() : [];
-            $fleet_stats = [
-                'total_requests' => (int)($dash_data['total_requests'] ?? 0),
-                'requests_blocked' => (int)($dash_data['total_attacks'] ?? 0),
-                'requests_allowed' => (int)($dash_data['total_allowed'] ?? 0),
-                'total_blocked' => (int)($dash_data['total_attacks'] ?? 0),
-                'requests_today' => (int)($dash_data['today_requests'] ?? 0),
-                'blocked_today' => (int)($dash_data['today_attacks'] ?? 0),
-                'allowed_today' => (int)($dash_data['today_allowed'] ?? 0),
-                'daily_counts' => $dash_data['daily_map'] ?? [],
-                'daily_labels' => $dash_data['daily_labels'] ?? [],
-                'daily_series' => $dash_data['daily_counts'] ?? [],
-                'hourly_total' => $dash_data['hourly_total'] ?? [],
-                'attack_types' => $dash_data['attack_types_labels'] ?? [],
-                'attack_counts' => $dash_data['attack_types_counts'] ?? [],
-                'top_attackers' => $dash_data['top_attackers'] ?? [],
-                'recent_logs' => $dash_data['recent_logs'] ?? [],
-            ];
+            $needs_stats = empty($action) || in_array($action, ['get_stats', 'get_dashboard_data'], true);
+            $fleet_stats = [];
+            if ($needs_stats) {
+                $logger = class_exists('WAF_FW_Logger') ? WAF_FW_Logger::instance() : null;
+                $dash_data = $logger ? $logger->get_dashboard_data() : [];
+                $fleet_stats = [
+                    'total_requests' => (int)($dash_data['total_requests'] ?? 0),
+                    'requests_blocked' => (int)($dash_data['total_attacks'] ?? 0),
+                    'requests_allowed' => (int)($dash_data['total_allowed'] ?? 0),
+                    'total_blocked' => (int)($dash_data['total_attacks'] ?? 0),
+                    'requests_today' => (int)($dash_data['today_requests'] ?? 0),
+                    'blocked_today' => (int)($dash_data['today_attacks'] ?? 0),
+                    'allowed_today' => (int)($dash_data['today_allowed'] ?? 0),
+                    'daily_counts' => $dash_data['daily_map'] ?? [],
+                    'daily_labels' => $dash_data['daily_labels'] ?? [],
+                    'daily_series' => $dash_data['daily_counts'] ?? [],
+                    'hourly_total' => $dash_data['hourly_total'] ?? [],
+                    'attack_types' => $dash_data['attack_types_labels'] ?? [],
+                    'attack_counts' => $dash_data['attack_types_counts'] ?? [],
+                    'top_attackers' => $dash_data['top_attackers'] ?? [],
+                    'recent_logs' => $dash_data['recent_logs'] ?? [],
+                ];
+            }
 
             // Clean any stray notices or database output from previous plugins/WordPress core
             while (ob_get_level() > 0) {
@@ -3793,7 +3816,14 @@ function waf_fw_handle_cloud_sync_webhook() {
                 header('Content-Type: application/json; charset=UTF-8');
             }
             $bl_list = (array) get_option('waf_fw_local_blacklist_cache', []);
-            $inventory = class_exists('WAF_FW_ML_Api_Client') ? WAF_FW_ML_Api_Client::get_site_inventory() : [];
+            $needs_inventory = empty($action) || in_array($action, [
+                'sync_inventory', 'get_inventory', 'refresh_plugins', 'refresh_themes',
+                'toggle_plugin', 'delete_plugin', 'install_plugin',
+                'delete_theme', 'install_theme', 'update_plugin', 'update_all_plugins',
+                'activate_theme', 'switch_theme', 'update_theme', 'update_all_themes',
+                'bulk_plugins_action', 'bulk_themes_action', 'toggle_auto_update', 'set_auto_update'
+            ], true);
+            $inventory = ($needs_inventory && class_exists('WAF_FW_ML_Api_Client')) ? WAF_FW_ML_Api_Client::get_site_inventory() : [];
             echo json_encode([
                 'status' => 'success',
                 'message' => 'MDefender cloud blacklist & country rules synced successfully',
@@ -4048,6 +4078,7 @@ add_action('rest_api_init', function() {
             delete_transient('waf_fw_last_bl_sync');
             delete_transient('waf_fw_cloud_threat_ips');
             $pushed_data = $request->get_json_params();
+            $incoming_act = sanitize_text_field((is_array($pushed_data) ? ($pushed_data['action'] ?? '') : '') ?: ($_REQUEST['action'] ?? ''));
             if (is_array($pushed_data) && (isset($pushed_data['blacklist']) || isset($pushed_data['blocked_countries']) || isset($pushed_data['config']))) {
                 if (isset($pushed_data['blacklist']) && is_array($pushed_data['blacklist'])) {
                     $ips = array_values(array_filter(array_map('sanitize_text_field', $pushed_data['blacklist'])));
@@ -4059,26 +4090,11 @@ add_action('rest_api_init', function() {
                 }
                 if (isset($pushed_data['blocked_countries']) && is_array($pushed_data['blocked_countries'])) {
                     $countries = array_values(array_filter(array_map('sanitize_text_field', $pushed_data['blocked_countries'])));
-                    $incoming_act = sanitize_text_field($pushed_data['action'] ?? $_REQUEST['action'] ?? '');
                     $del_c = strtoupper(trim(sanitize_text_field($pushed_data['country_code'] ?? $pushed_data['code'] ?? $_REQUEST['country_code'] ?? $_REQUEST['code'] ?? '')));
                     if (($incoming_act === 'delete_country_block' || $incoming_act === 'remove_country_block') && !empty($del_c)) {
                         $countries = array_values(array_diff($countries, [$del_c]));
                     }
                     update_option('waf_fw_blocked_countries', implode(',', $countries));
-                    if (class_exists('WAF_FW_Engine')) {
-                        WAF_FW_Engine::instance()->export_fast_cache();
-                    }
-                    if (function_exists('apcu_delete')) {
-                        apcu_delete('mdefender_waf_fast_cache');
-                    }
-                }
-                $del_c_early = strtoupper(trim(sanitize_text_field($pushed_data['country_code'] ?? $pushed_data['code'] ?? $_REQUEST['country_code'] ?? $_REQUEST['code'] ?? '')));
-                $act_early = sanitize_text_field($pushed_data['action'] ?? $_REQUEST['action'] ?? '');
-                if (($act_early === 'delete_country_block' || $act_early === 'remove_country_block') && !empty($del_c_early)) {
-                    $raw_curr = (string) get_option('waf_fw_blocked_countries', '');
-                    $curr_list = array_values(array_filter(array_map('trim', explode(',', strtoupper($raw_curr)))));
-                    $curr_list = array_values(array_diff($curr_list, [$del_c_early]));
-                    update_option('waf_fw_blocked_countries', implode(',', $curr_list));
                     if (class_exists('WAF_FW_Engine')) {
                         WAF_FW_Engine::instance()->export_fast_cache();
                     }
@@ -4095,8 +4111,40 @@ add_action('rest_api_init', function() {
                 if (class_exists('WAF_FW_Engine')) {
                     WAF_FW_Engine::instance()->export_fast_cache();
                 }
-            } else {
+            } elseif (empty($incoming_act)) {
                 waf_fw_sync_cloud_blacklist_fast(true);
+            }
+
+            if ($incoming_act === 'delete_country_block' || $incoming_act === 'remove_country_block') {
+                $del_c_early = strtoupper(trim(sanitize_text_field((is_array($pushed_data) ? ($pushed_data['country_code'] ?? $pushed_data['code'] ?? '') : '') ?: ($_REQUEST['country_code'] ?? $_REQUEST['code'] ?? ''))));
+                if (!empty($del_c_early)) {
+                    $raw_curr = (string) get_option('waf_fw_blocked_countries', '');
+                    $curr_list = array_values(array_filter(array_map('trim', explode(',', strtoupper($raw_curr)))));
+                    $curr_list = array_values(array_diff($curr_list, [$del_c_early]));
+                    update_option('waf_fw_blocked_countries', implode(',', $curr_list));
+                    if (class_exists('WAF_FW_Engine')) {
+                        WAF_FW_Engine::instance()->export_fast_cache();
+                    }
+                    if (function_exists('apcu_delete')) {
+                        apcu_delete('mdefender_waf_fast_cache');
+                    }
+                }
+            } elseif ($incoming_act === 'add_country_block') {
+                $add_c_early = strtoupper(trim(sanitize_text_field((is_array($pushed_data) ? ($pushed_data['country_code'] ?? $pushed_data['code'] ?? '') : '') ?: ($_REQUEST['country_code'] ?? $_REQUEST['code'] ?? ''))));
+                if (!empty($add_c_early) && strlen($add_c_early) === 2) {
+                    $raw_curr = (string) get_option('waf_fw_blocked_countries', '');
+                    $curr_list = array_values(array_filter(array_map('trim', explode(',', strtoupper($raw_curr)))));
+                    if (!in_array($add_c_early, $curr_list, true)) {
+                        $curr_list[] = $add_c_early;
+                    }
+                    update_option('waf_fw_blocked_countries', implode(',', $curr_list));
+                    if (class_exists('WAF_FW_Engine')) {
+                        WAF_FW_Engine::instance()->export_fast_cache();
+                    }
+                    if (function_exists('apcu_delete')) {
+                        apcu_delete('mdefender_waf_fast_cache');
+                    }
+                }
             }
             $bl_list = (array) get_option('waf_fw_local_blacklist_cache', []);
             $inventory = class_exists('WAF_FW_ML_Api_Client') ? WAF_FW_ML_Api_Client::get_site_inventory() : [];
