@@ -74,9 +74,9 @@ export default function BulkThemes() {
     if (!Array.isArray(results) || results.length === 0) {
       throw new Error('WordPress origin returned no per-site action results.')
     }
-    const failed = results.filter(result => result?.success !== true)
+    const failed = results.filter(result => result?.success !== true && result?.queued !== true)
     if (failed.length > 0) {
-      throw new Error(`${failed.length} of ${results.length} WordPress site action(s) failed.`)
+      throw new Error(failed[0]?.message || `${failed.length} of ${results.length} WordPress site action(s) failed.`)
     }
     return data
   }

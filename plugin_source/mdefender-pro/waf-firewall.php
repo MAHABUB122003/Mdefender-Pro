@@ -8,6 +8,12 @@
 defined('ABSPATH') || exit;
 
 add_filter('cron_schedules', function($schedules) {
+    if (!isset($schedules['every_minute'])) {
+        $schedules['every_minute'] = [
+            'interval' => 60,
+            'display' => __('Once every minute', 'mdefender-pro'),
+        ];
+    }
     if (!isset($schedules['monthly'])) {
         $schedules['monthly'] = [
             'interval' => 30 * DAY_IN_SECONDS,
@@ -46,26 +52,76 @@ if (!function_exists('waf_fw_update_result')) {
     }
 }
 
+if (!function_exists('waf_fw_ensure_filesystem')) {
+    function waf_fw_ensure_filesystem() {
+        require_once ABSPATH . 'wp-admin/includes/file.php';
+        require_once ABSPATH . 'wp-admin/includes/misc.php';
+        require_once ABSPATH . 'wp-admin/includes/class-wp-upgrader.php';
+        $direct_cb = function($method) {
+            return is_writable(WP_CONTENT_DIR) ? 'direct' : $method;
+        };
+        if (is_writable(WP_CONTENT_DIR)) {
+            add_filter('filesystem_method', $direct_cb, 999);
+        }
+        ob_start();
+        WP_Filesystem();
+        @ob_end_clean();
+        if (is_writable(WP_CONTENT_DIR)) {
+            remove_filter('filesystem_method', $direct_cb, 999);
+        }
+    }
+}
+
 if (!function_exists('waf_fw_get_upgrader_skin')) {
     function waf_fw_get_upgrader_skin() {
-        require_once ABSPATH . 'wp-admin/includes/file.php';
-        require_once ABSPATH . 'wp-admin/includes/class-wp-upgrader.php';
+        waf_fw_ensure_filesystem();
         return class_exists('WP_Ajax_Upgrader_Skin')
             ? new WP_Ajax_Upgrader_Skin()
             : new Automatic_Upgrader_Skin();
     }
 }
 
+if (!function_exists('waf_fw_resolve_plugin_file')) {
+    function waf_fw_resolve_plugin_file($plugin_file_or_id, $plugins = null) {
+        if (!function_exists('get_plugins')) {
+            require_once ABSPATH . 'wp-admin/includes/plugin.php';
+        }
+        if ($plugins === null) {
+            $plugins = get_plugins();
+        }
+        $target = trim((string) $plugin_file_or_id);
+        if ($target === '') {
+            return '';
+        }
+        if (isset($plugins[$target])) {
+            return $target;
+        }
+        foreach ($plugins as $pfile => $pdata) {
+            $slug_dir = dirname($pfile);
+            if ($slug_dir === $target || sanitize_title($pdata['Name'] ?? '') === $target || strpos($pfile, $target) !== false) {
+                return $pfile;
+            }
+        }
+        return $target;
+    }
+}
+
 if (!function_exists('waf_fw_update_plugins')) {
     function waf_fw_update_plugins($plugin_file = '') {
+        @set_time_limit(180);
         require_once ABSPATH . 'wp-admin/includes/plugin.php';
         require_once ABSPATH . 'wp-admin/includes/update.php';
+        waf_fw_ensure_filesystem();
         $plugins = get_plugins();
 
-        if ($plugin_file !== '' && !isset($plugins[$plugin_file])) {
-            return waf_fw_update_result(false, 'failed', 'The requested plugin is not installed.');
+        if ($plugin_file !== '') {
+            $plugin_file = waf_fw_resolve_plugin_file($plugin_file, $plugins);
+            if (!isset($plugins[$plugin_file])) {
+                return waf_fw_update_result(false, 'failed', 'The requested plugin is not installed.');
+            }
         }
 
+        delete_site_transient('update_plugins');
         wp_update_plugins();
         $updates = get_site_transient('update_plugins');
         $targets = $plugin_file !== ''
@@ -81,10 +137,25 @@ if (!function_exists('waf_fw_update_plugins')) {
             return waf_fw_update_result(true, 'no_update', 'No plugin updates are available.', ['versions' => $versions]);
         }
 
+        $direct_cb = function($method) {
+            return is_writable(WP_CONTENT_DIR) ? 'direct' : $method;
+        };
+        if (is_writable(WP_CONTENT_DIR)) {
+            add_filter('filesystem_method', $direct_cb, 999);
+        }
+        ob_start();
         $upgrader = new Plugin_Upgrader(waf_fw_get_upgrader_skin());
         $results = $plugin_file !== ''
             ? [$plugin_file => $upgrader->upgrade($plugin_file)]
             : $upgrader->bulk_upgrade($targets);
+        @ob_end_clean();
+        if (is_writable(WP_CONTENT_DIR)) {
+            remove_filter('filesystem_method', $direct_cb, 999);
+        }
+
+        if (function_exists('wp_clean_plugins_cache')) {
+            wp_clean_plugins_cache(true);
+        }
         $installed = get_plugins();
         $updated = [];
         $failed = [];
@@ -108,13 +179,16 @@ if (!function_exists('waf_fw_update_plugins')) {
 
 if (!function_exists('waf_fw_update_themes')) {
     function waf_fw_update_themes($theme_slug = '') {
+        @set_time_limit(180);
         require_once ABSPATH . 'wp-admin/includes/theme.php';
         require_once ABSPATH . 'wp-admin/includes/update.php';
+        waf_fw_ensure_filesystem();
         $themes = wp_get_themes();
         if ($theme_slug !== '' && !isset($themes[$theme_slug])) {
             return waf_fw_update_result(false, 'failed', 'The requested theme is not installed.');
         }
 
+        delete_site_transient('update_themes');
         wp_update_themes();
         $updates = get_site_transient('update_themes');
         $targets = $theme_slug !== ''
@@ -130,10 +204,25 @@ if (!function_exists('waf_fw_update_themes')) {
             return waf_fw_update_result(true, 'no_update', 'No theme updates are available.', ['versions' => $versions]);
         }
 
+        $direct_cb = function($method) {
+            return is_writable(WP_CONTENT_DIR) ? 'direct' : $method;
+        };
+        if (is_writable(WP_CONTENT_DIR)) {
+            add_filter('filesystem_method', $direct_cb, 999);
+        }
+        ob_start();
         $upgrader = new Theme_Upgrader(waf_fw_get_upgrader_skin());
         $results = $theme_slug !== ''
             ? [$theme_slug => $upgrader->upgrade($theme_slug)]
             : $upgrader->bulk_upgrade($targets);
+        @ob_end_clean();
+        if (is_writable(WP_CONTENT_DIR)) {
+            remove_filter('filesystem_method', $direct_cb, 999);
+        }
+
+        if (function_exists('wp_clean_themes_cache')) {
+            wp_clean_themes_cache(true);
+        }
         $installed = wp_get_themes();
         $updated = [];
         $failed = [];
@@ -171,8 +260,9 @@ if (!function_exists('waf_fw_get_installed_wp_version')) {
 
 if (!function_exists('waf_fw_update_core')) {
     function waf_fw_update_core($target_version = '') {
+        @set_time_limit(240);
         require_once ABSPATH . 'wp-admin/includes/update.php';
-        require_once ABSPATH . 'wp-admin/includes/class-wp-upgrader.php';
+        waf_fw_ensure_filesystem();
 
         $current_version = waf_fw_get_installed_wp_version();
         wp_version_check(true);
@@ -194,8 +284,19 @@ if (!function_exists('waf_fw_update_core')) {
             return waf_fw_update_result(false, 'failed', 'WordPress.org did not provide the requested core update.', ['installed_version' => $current_version]);
         }
 
+        $direct_cb = function($method) {
+            return is_writable(WP_CONTENT_DIR) ? 'direct' : $method;
+        };
+        if (is_writable(WP_CONTENT_DIR)) {
+            add_filter('filesystem_method', $direct_cb, 999);
+        }
+        ob_start();
         $upgrader = new Core_Upgrader(waf_fw_get_upgrader_skin());
         $result = $upgrader->upgrade($offer);
+        @ob_end_clean();
+        if (is_writable(WP_CONTENT_DIR)) {
+            remove_filter('filesystem_method', $direct_cb, 999);
+        }
         if (is_wp_error($result)) {
             return waf_fw_update_result(false, 'failed', $result->get_error_message(), ['installed_version' => $current_version]);
         }
@@ -471,7 +572,7 @@ function waf_fw_activate() {
             wp_schedule_event(time(), 'daily', 'waf_fw_file_integrity_check');
         }
         if (!wp_next_scheduled('waf_fw_cloud_heartbeat')) {
-            wp_schedule_event(time(), 'hourly', 'waf_fw_cloud_heartbeat');
+            wp_schedule_event(time(), 'every_minute', 'waf_fw_cloud_heartbeat');
         }
         // Immediately sync cloud rules, blacklist, and country blocks on activation
         if (function_exists('waf_fw_sync_cloud_blacklist_fast')) {
@@ -2094,6 +2195,125 @@ function waf_fw_handle_cloud_sync_webhook() {
             } elseif ($action === 'toggle_auto_update' || $action === 'set_auto_update') {
                 $target_type = sanitize_text_field($_REQUEST['type'] ?? $pushed_data['type'] ?? 'plugin');
                 $enabled = (isset($_REQUEST['enabled']) && ($_REQUEST['enabled'] === '1' || $_REQUEST['enabled'] === 'true' || $_REQUEST['enabled'] === true)) ||
+                           (isset($pushed_data['enabled']) && ($pushed_data['enabled'] === '1' || $pushed_data['enabled'] === 'true' || $pushed_data['enabled'] === true || $pushed_data['enabled'] === 1));
+                if ($target_type === 'theme') {
+                    $slug = sanitize_title($_REQUEST['theme_slug'] ?? $pushed_data['theme_slug'] ?? $_REQUEST['theme'] ?? $pushed_data['theme'] ?? $_REQUEST['slug'] ?? $pushed_data['slug'] ?? '');
+                    $auto_themes = (array) get_option('auto_update_themes', []);
+                    if ($enabled) {
+                        if ($slug && !in_array($slug, $auto_themes, true)) $auto_themes[] = $slug;
+                    } else {
+                        $auto_themes = array_values(array_diff($auto_themes, [$slug]));
+                    }
+                    update_option('auto_update_themes', array_unique($auto_themes));
+                    $action_result = ['success' => true, 'type' => 'theme', 'target' => $slug, 'auto_update' => $enabled];
+                } else {
+                    $pfile = waf_fw_resolve_plugin_file(sanitize_text_field($_REQUEST['plugin_file'] ?? $pushed_data['plugin_file'] ?? $_REQUEST['plugin'] ?? $pushed_data['plugin'] ?? $_REQUEST['plugin_id'] ?? $pushed_data['plugin_id'] ?? ''));
+                    $auto_plugins = (array) get_option('auto_update_plugins', []);
+                    if ($enabled) {
+                        if ($pfile && !in_array($pfile, $auto_plugins, true)) $auto_plugins[] = $pfile;
+                    } else {
+                        $auto_plugins = array_values(array_diff($auto_plugins, [$pfile]));
+                    }
+                    update_option('auto_update_plugins', array_unique($auto_plugins));
+                    $action_result = ['success' => true, 'type' => 'plugin', 'target' => $pfile, 'auto_update' => $enabled];
+                }
+            } elseif ($action === 'bulk_plugins_action') {
+                if (!function_exists('get_plugins')) {
+                    require_once ABSPATH . 'wp-admin/includes/plugin.php';
+                }
+                waf_fw_ensure_filesystem();
+                $bulk_action = sanitize_text_field($_REQUEST['bulk_action'] ?? $pushed_data['bulk_action'] ?? '');
+                $raw_plugins = $_REQUEST['plugins'] ?? $pushed_data['plugins'] ?? [];
+                if (is_string($raw_plugins)) {
+                    $raw_plugins = json_decode($raw_plugins, true) ?: explode(',', $raw_plugins);
+                }
+                $plugin_files = (array) $raw_plugins;
+                $processed = [];
+                if ($bulk_action === 'activate') {
+                    foreach ($plugin_files as $pf) {
+                        $clean_pf = waf_fw_resolve_plugin_file(trim((string) $pf));
+                        if ($clean_pf) { activate_plugin($clean_pf); $processed[] = $clean_pf; }
+                    }
+                    $action_result = ['success' => true, 'bulk_action' => $bulk_action, 'processed' => $processed, 'count' => count($processed)];
+                } elseif ($bulk_action === 'deactivate') {
+                    foreach ($plugin_files as $pf) {
+                        $clean_pf = waf_fw_resolve_plugin_file(trim((string) $pf));
+                        if ($clean_pf && strpos($clean_pf, 'mdefender-pro') === false) { deactivate_plugins($clean_pf); $processed[] = $clean_pf; }
+                    }
+                    $action_result = ['success' => true, 'bulk_action' => $bulk_action, 'processed' => $processed, 'count' => count($processed)];
+                } elseif ($bulk_action === 'delete') {
+                    $deletable = [];
+                    foreach ($plugin_files as $pf) {
+                        $clean_pf = waf_fw_resolve_plugin_file(trim((string) $pf));
+                        if ($clean_pf && strpos($clean_pf, 'mdefender-pro') === false) { deactivate_plugins($clean_pf); $deletable[] = $clean_pf; }
+                    }
+                    if (!empty($deletable)) { delete_plugins($deletable); $processed = $deletable; }
+                    $action_result = ['success' => true, 'bulk_action' => $bulk_action, 'processed' => $processed, 'count' => count($processed)];
+                } elseif ($bulk_action === 'update') {
+                    $failed_items = [];
+                    foreach ($plugin_files as $pf) {
+                        $clean_pf = waf_fw_resolve_plugin_file(trim((string) $pf));
+                        if (!$clean_pf) continue;
+                        $up_res = waf_fw_update_plugins($clean_pf);
+                        if (!empty($up_res['success'])) { $processed[] = $clean_pf; } else { $failed_items[$clean_pf] = $up_res['message'] ?? 'Update failed'; }
+                    }
+                    $action_result = ['success' => empty($failed_items), 'bulk_action' => $bulk_action, 'processed' => $processed, 'failed' => $failed_items, 'count' => count($processed), 'message' => empty($failed_items) ? 'Selected plugins updated.' : implode('; ', $failed_items)];
+                } elseif ($bulk_action === 'enable_auto_update' || $bulk_action === 'disable_auto_update') {
+                    $auto_plugins = (array) get_option('auto_update_plugins', []);
+                    $enable = ($bulk_action === 'enable_auto_update');
+                    foreach ($plugin_files as $pf) {
+                        $clean_pf = waf_fw_resolve_plugin_file(trim((string) $pf));
+                        if (!$clean_pf) continue;
+                        if ($enable) { if (!in_array($clean_pf, $auto_plugins, true)) $auto_plugins[] = $clean_pf; } else { $auto_plugins = array_values(array_diff($auto_plugins, [$clean_pf])); }
+                        $processed[] = $clean_pf;
+                    }
+                    update_option('auto_update_plugins', array_unique($auto_plugins));
+                    $action_result = ['success' => true, 'bulk_action' => $bulk_action, 'processed' => $processed, 'count' => count($processed)];
+                }
+            } elseif ($action === 'bulk_themes_action') {
+                require_once ABSPATH . 'wp-admin/includes/theme.php';
+                waf_fw_ensure_filesystem();
+                $bulk_action = sanitize_text_field($_REQUEST['bulk_action'] ?? $pushed_data['bulk_action'] ?? '');
+                $raw_themes = $_REQUEST['themes'] ?? $pushed_data['themes'] ?? [];
+                if (is_string($raw_themes)) {
+                    $raw_themes = json_decode($raw_themes, true) ?: explode(',', $raw_themes);
+                }
+                $theme_slugs = (array) $raw_themes;
+                $active_theme_slug = get_stylesheet();
+                $processed = [];
+                if ($bulk_action === 'delete') {
+                    foreach ($theme_slugs as $ts) {
+                        $clean_ts = sanitize_title(trim((string) $ts));
+                        if ($clean_ts && $clean_ts !== $active_theme_slug) { delete_theme($clean_ts); $processed[] = $clean_ts; }
+                    }
+                    $action_result = ['success' => true, 'bulk_action' => $bulk_action, 'processed' => $processed, 'count' => count($processed)];
+                } elseif ($bulk_action === 'update') {
+                    $failed_items = [];
+                    foreach ($theme_slugs as $ts) {
+                        $clean_ts = sanitize_title(trim((string) $ts));
+                        if (!$clean_ts) continue;
+                        $up_res = waf_fw_update_themes($clean_ts);
+                        if (!empty($up_res['success'])) { $processed[] = $clean_ts; } else { $failed_items[$clean_ts] = $up_res['message'] ?? 'Update failed'; }
+                    }
+                    $action_result = ['success' => empty($failed_items), 'bulk_action' => $bulk_action, 'processed' => $processed, 'failed' => $failed_items, 'count' => count($processed), 'message' => empty($failed_items) ? 'Selected themes updated.' : implode('; ', $failed_items)];
+                } elseif ($bulk_action === 'enable_auto_update' || $bulk_action === 'disable_auto_update') {
+                    $auto_themes = (array) get_option('auto_update_themes', []);
+                    $enable = ($bulk_action === 'enable_auto_update');
+                    foreach ($theme_slugs as $ts) {
+                        $clean_ts = sanitize_title(trim((string) $ts));
+                        if (!$clean_ts) continue;
+                        if ($enable) { if (!in_array($clean_ts, $auto_themes, true)) $auto_themes[] = $clean_ts; } else { $auto_themes = array_values(array_diff($auto_themes, [$clean_ts])); }
+                        $processed[] = $clean_ts;
+                    }
+                    update_option('auto_update_themes', array_unique($auto_themes));
+                    $action_result = ['success' => true, 'bulk_action' => $bulk_action, 'processed' => $processed, 'count' => count($processed)];
+                }
+            } elseif ($action === 'update_core' || $action === 'upgrade_core') {
+                $target_ver = sanitize_text_field($_REQUEST['version'] ?? $pushed_data['version'] ?? '');
+                $action_result = waf_fw_update_core($target_ver);
+            } elseif ($action === 'toggle_auto_update' || $action === 'set_auto_update') {
+                $target_type = sanitize_text_field($_REQUEST['type'] ?? $pushed_data['type'] ?? 'plugin');
+                $enabled = (isset($_REQUEST['enabled']) && ($_REQUEST['enabled'] === '1' || $_REQUEST['enabled'] === 'true' || $_REQUEST['enabled'] === true)) ||
                            (isset($pushed_data['enabled']) && ($pushed_data['enabled'] === '1' || $pushed_data['enabled'] === 'true' || $pushed_data['enabled'] === true));
                 if ($target_type === 'theme') {
                     $slug = sanitize_title($_REQUEST['theme_slug'] ?? $pushed_data['theme_slug'] ?? $_REQUEST['theme'] ?? $pushed_data['theme'] ?? $_REQUEST['slug'] ?? $pushed_data['slug'] ?? '');
@@ -2170,17 +2390,30 @@ function waf_fw_handle_cloud_sync_webhook() {
                         $processed = $deletable;
                     }
                 } elseif ($bulk_action === 'update') {
-                    $trans = get_site_transient('update_plugins');
+                    $updated_items = [];
+                    $failed_items = [];
                     foreach ($plugin_files as $pf) {
                         $clean_pf = sanitize_text_field(trim($pf));
-                        if ($trans && isset($trans->response[$clean_pf])) {
-                            unset($trans->response[$clean_pf]);
+                        if (!$clean_pf) continue;
+                        $up_res = waf_fw_update_plugins($clean_pf);
+                        if (!empty($up_res['success'])) {
+                            $processed[] = $clean_pf;
+                            $updated_items[] = $clean_pf;
+                        } else {
+                            $failed_items[$clean_pf] = $up_res['message'] ?? 'Plugin update failed.';
                         }
-                        $processed[] = $clean_pf;
                     }
-                    if ($trans) {
-                        set_site_transient('update_plugins', $trans);
-                    }
+                    $action_result = [
+                        'success' => empty($failed_items),
+                        'bulk_action' => $bulk_action,
+                        'processed' => $processed,
+                        'updated' => $updated_items,
+                        'failed' => $failed_items,
+                        'count' => count($processed),
+                        'message' => empty($failed_items)
+                            ? ('Updated ' . count($processed) . ' plugin(s) cleanly.')
+                            : ('One or more plugin updates failed: ' . implode('; ', $failed_items)),
+                    ];
                 } elseif ($bulk_action === 'enable_auto_update' || $bulk_action === 'disable_auto_update') {
                     $auto_plugins = (array) get_option('auto_update_plugins', []);
                     $enable = ($bulk_action === 'enable_auto_update');
@@ -2195,7 +2428,9 @@ function waf_fw_handle_cloud_sync_webhook() {
                     }
                     update_option('auto_update_plugins', array_unique($auto_plugins));
                 }
-                $action_result = ['success' => true, 'bulk_action' => $bulk_action, 'processed' => $processed, 'count' => count($processed)];
+                if (!isset($action_result)) {
+                    $action_result = ['success' => true, 'bulk_action' => $bulk_action, 'processed' => $processed, 'count' => count($processed)];
+                }
             } elseif ($action === 'bulk_themes_action') {
                 require_once ABSPATH . 'wp-admin/includes/theme.php';
                 require_once ABSPATH . 'wp-admin/includes/file.php';
@@ -2217,17 +2452,30 @@ function waf_fw_handle_cloud_sync_webhook() {
                         }
                     }
                 } elseif ($bulk_action === 'update') {
-                    $trans = get_site_transient('update_themes');
+                    $updated_items = [];
+                    $failed_items = [];
                     foreach ($theme_slugs as $ts) {
                         $clean_ts = sanitize_title(trim($ts));
-                        if ($trans && isset($trans->response[$clean_ts])) {
-                            unset($trans->response[$clean_ts]);
+                        if (!$clean_ts) continue;
+                        $up_res = waf_fw_update_themes($clean_ts);
+                        if (!empty($up_res['success'])) {
+                            $processed[] = $clean_ts;
+                            $updated_items[] = $clean_ts;
+                        } else {
+                            $failed_items[$clean_ts] = $up_res['message'] ?? 'Theme update failed.';
                         }
-                        $processed[] = $clean_ts;
                     }
-                    if ($trans) {
-                        set_site_transient('update_themes', $trans);
-                    }
+                    $action_result = [
+                        'success' => empty($failed_items),
+                        'bulk_action' => $bulk_action,
+                        'processed' => $processed,
+                        'updated' => $updated_items,
+                        'failed' => $failed_items,
+                        'count' => count($processed),
+                        'message' => empty($failed_items)
+                            ? ('Updated ' . count($processed) . ' theme(s) cleanly.')
+                            : ('One or more theme updates failed: ' . implode('; ', $failed_items)),
+                    ];
                 } elseif ($bulk_action === 'enable_auto_update' || $bulk_action === 'disable_auto_update') {
                     $auto_themes = (array) get_option('auto_update_themes', []);
                     $enable = ($bulk_action === 'enable_auto_update');
@@ -2242,7 +2490,9 @@ function waf_fw_handle_cloud_sync_webhook() {
                     }
                     update_option('auto_update_themes', array_unique($auto_themes));
                 }
-                $action_result = ['success' => true, 'bulk_action' => $bulk_action, 'processed' => $processed, 'count' => count($processed)];
+                if (!isset($action_result)) {
+                    $action_result = ['success' => true, 'bulk_action' => $bulk_action, 'processed' => $processed, 'count' => count($processed)];
+                }
             } elseif ($action === 'core_status' || $action === 'get_core_status') {
                 global $wpdb;
                 $wp_ver = get_bloginfo('version');
@@ -4332,6 +4582,125 @@ add_action('rest_api_init', function() {
                     : waf_fw_update_result(false, 'failed', 'A theme slug is required.');
             } elseif ($action === 'update_all_themes') {
                 $action_result = waf_fw_update_themes();
+            } elseif ($action === 'update_core' || $action === 'upgrade_core') {
+                $target_ver = sanitize_text_field($_REQUEST['version'] ?? $pushed_data['version'] ?? '');
+                $action_result = waf_fw_update_core($target_ver);
+            } elseif ($action === 'toggle_auto_update' || $action === 'set_auto_update') {
+                $target_type = sanitize_text_field($_REQUEST['type'] ?? $pushed_data['type'] ?? 'plugin');
+                $enabled = (isset($_REQUEST['enabled']) && ($_REQUEST['enabled'] === '1' || $_REQUEST['enabled'] === 'true' || $_REQUEST['enabled'] === true)) ||
+                           (isset($pushed_data['enabled']) && ($pushed_data['enabled'] === '1' || $pushed_data['enabled'] === 'true' || $pushed_data['enabled'] === true || $pushed_data['enabled'] === 1));
+                if ($target_type === 'theme') {
+                    $slug = sanitize_title($_REQUEST['theme_slug'] ?? $pushed_data['theme_slug'] ?? $_REQUEST['theme'] ?? $pushed_data['theme'] ?? $_REQUEST['slug'] ?? $pushed_data['slug'] ?? '');
+                    $auto_themes = (array) get_option('auto_update_themes', []);
+                    if ($enabled) {
+                        if ($slug && !in_array($slug, $auto_themes, true)) $auto_themes[] = $slug;
+                    } else {
+                        $auto_themes = array_values(array_diff($auto_themes, [$slug]));
+                    }
+                    update_option('auto_update_themes', array_unique($auto_themes));
+                    $action_result = ['success' => true, 'type' => 'theme', 'target' => $slug, 'auto_update' => $enabled];
+                } else {
+                    $pfile = waf_fw_resolve_plugin_file(sanitize_text_field($_REQUEST['plugin_file'] ?? $pushed_data['plugin_file'] ?? $_REQUEST['plugin'] ?? $pushed_data['plugin'] ?? $_REQUEST['plugin_id'] ?? $pushed_data['plugin_id'] ?? ''));
+                    $auto_plugins = (array) get_option('auto_update_plugins', []);
+                    if ($enabled) {
+                        if ($pfile && !in_array($pfile, $auto_plugins, true)) $auto_plugins[] = $pfile;
+                    } else {
+                        $auto_plugins = array_values(array_diff($auto_plugins, [$pfile]));
+                    }
+                    update_option('auto_update_plugins', array_unique($auto_plugins));
+                    $action_result = ['success' => true, 'type' => 'plugin', 'target' => $pfile, 'auto_update' => $enabled];
+                }
+            } elseif ($action === 'bulk_plugins_action') {
+                if (!function_exists('get_plugins')) {
+                    require_once ABSPATH . 'wp-admin/includes/plugin.php';
+                }
+                waf_fw_ensure_filesystem();
+                $bulk_action = sanitize_text_field($_REQUEST['bulk_action'] ?? $pushed_data['bulk_action'] ?? '');
+                $raw_plugins = $_REQUEST['plugins'] ?? $pushed_data['plugins'] ?? [];
+                if (is_string($raw_plugins)) {
+                    $raw_plugins = json_decode($raw_plugins, true) ?: explode(',', $raw_plugins);
+                }
+                $plugin_files = (array) $raw_plugins;
+                $processed = [];
+                if ($bulk_action === 'activate') {
+                    foreach ($plugin_files as $pf) {
+                        $clean_pf = waf_fw_resolve_plugin_file(trim((string) $pf));
+                        if ($clean_pf) { activate_plugin($clean_pf); $processed[] = $clean_pf; }
+                    }
+                    $action_result = ['success' => true, 'bulk_action' => $bulk_action, 'processed' => $processed, 'count' => count($processed)];
+                } elseif ($bulk_action === 'deactivate') {
+                    foreach ($plugin_files as $pf) {
+                        $clean_pf = waf_fw_resolve_plugin_file(trim((string) $pf));
+                        if ($clean_pf && strpos($clean_pf, 'mdefender-pro') === false) { deactivate_plugins($clean_pf); $processed[] = $clean_pf; }
+                    }
+                    $action_result = ['success' => true, 'bulk_action' => $bulk_action, 'processed' => $processed, 'count' => count($processed)];
+                } elseif ($bulk_action === 'delete') {
+                    $deletable = [];
+                    foreach ($plugin_files as $pf) {
+                        $clean_pf = waf_fw_resolve_plugin_file(trim((string) $pf));
+                        if ($clean_pf && strpos($clean_pf, 'mdefender-pro') === false) { deactivate_plugins($clean_pf); $deletable[] = $clean_pf; }
+                    }
+                    if (!empty($deletable)) { delete_plugins($deletable); $processed = $deletable; }
+                    $action_result = ['success' => true, 'bulk_action' => $bulk_action, 'processed' => $processed, 'count' => count($processed)];
+                } elseif ($bulk_action === 'update') {
+                    $failed_items = [];
+                    foreach ($plugin_files as $pf) {
+                        $clean_pf = waf_fw_resolve_plugin_file(trim((string) $pf));
+                        if (!$clean_pf) continue;
+                        $up_res = waf_fw_update_plugins($clean_pf);
+                        if (!empty($up_res['success'])) { $processed[] = $clean_pf; } else { $failed_items[$clean_pf] = $up_res['message'] ?? 'Update failed'; }
+                    }
+                    $action_result = ['success' => empty($failed_items), 'bulk_action' => $bulk_action, 'processed' => $processed, 'failed' => $failed_items, 'count' => count($processed), 'message' => empty($failed_items) ? 'Selected plugins updated.' : implode('; ', $failed_items)];
+                } elseif ($bulk_action === 'enable_auto_update' || $bulk_action === 'disable_auto_update') {
+                    $auto_plugins = (array) get_option('auto_update_plugins', []);
+                    $enable = ($bulk_action === 'enable_auto_update');
+                    foreach ($plugin_files as $pf) {
+                        $clean_pf = waf_fw_resolve_plugin_file(trim((string) $pf));
+                        if (!$clean_pf) continue;
+                        if ($enable) { if (!in_array($clean_pf, $auto_plugins, true)) $auto_plugins[] = $clean_pf; } else { $auto_plugins = array_values(array_diff($auto_plugins, [$clean_pf])); }
+                        $processed[] = $clean_pf;
+                    }
+                    update_option('auto_update_plugins', array_unique($auto_plugins));
+                    $action_result = ['success' => true, 'bulk_action' => $bulk_action, 'processed' => $processed, 'count' => count($processed)];
+                }
+            } elseif ($action === 'bulk_themes_action') {
+                require_once ABSPATH . 'wp-admin/includes/theme.php';
+                waf_fw_ensure_filesystem();
+                $bulk_action = sanitize_text_field($_REQUEST['bulk_action'] ?? $pushed_data['bulk_action'] ?? '');
+                $raw_themes = $_REQUEST['themes'] ?? $pushed_data['themes'] ?? [];
+                if (is_string($raw_themes)) {
+                    $raw_themes = json_decode($raw_themes, true) ?: explode(',', $raw_themes);
+                }
+                $theme_slugs = (array) $raw_themes;
+                $active_theme_slug = get_stylesheet();
+                $processed = [];
+                if ($bulk_action === 'delete') {
+                    foreach ($theme_slugs as $ts) {
+                        $clean_ts = sanitize_title(trim((string) $ts));
+                        if ($clean_ts && $clean_ts !== $active_theme_slug) { delete_theme($clean_ts); $processed[] = $clean_ts; }
+                    }
+                    $action_result = ['success' => true, 'bulk_action' => $bulk_action, 'processed' => $processed, 'count' => count($processed)];
+                } elseif ($bulk_action === 'update') {
+                    $failed_items = [];
+                    foreach ($theme_slugs as $ts) {
+                        $clean_ts = sanitize_title(trim((string) $ts));
+                        if (!$clean_ts) continue;
+                        $up_res = waf_fw_update_themes($clean_ts);
+                        if (!empty($up_res['success'])) { $processed[] = $clean_ts; } else { $failed_items[$clean_ts] = $up_res['message'] ?? 'Update failed'; }
+                    }
+                    $action_result = ['success' => empty($failed_items), 'bulk_action' => $bulk_action, 'processed' => $processed, 'failed' => $failed_items, 'count' => count($processed), 'message' => empty($failed_items) ? 'Selected themes updated.' : implode('; ', $failed_items)];
+                } elseif ($bulk_action === 'enable_auto_update' || $bulk_action === 'disable_auto_update') {
+                    $auto_themes = (array) get_option('auto_update_themes', []);
+                    $enable = ($bulk_action === 'enable_auto_update');
+                    foreach ($theme_slugs as $ts) {
+                        $clean_ts = sanitize_title(trim((string) $ts));
+                        if (!$clean_ts) continue;
+                        if ($enable) { if (!in_array($clean_ts, $auto_themes, true)) $auto_themes[] = $clean_ts; } else { $auto_themes = array_values(array_diff($auto_themes, [$clean_ts])); }
+                        $processed[] = $clean_ts;
+                    }
+                    update_option('auto_update_themes', array_unique($auto_themes));
+                    $action_result = ['success' => true, 'bulk_action' => $bulk_action, 'processed' => $processed, 'count' => count($processed)];
+                }
             }
 
             // Fresh inventory after action
@@ -4873,8 +5242,9 @@ function waf_fw_cloud_heartbeat() {
     ]);
 
     if ($res && is_array($res)) {
-        // Sync configuration options
+        // Sync full configuration options (including Biometric Hold-Press & Bot Shield)
         if (!empty($res['config']) && is_array($res['config'])) {
+            waf_fw_apply_config_payload($res['config']);
             $config = $res['config'];
             if (isset($config['waf_mode'])) {
                 update_option('waf_fw_cloud_mode', sanitize_text_field($config['waf_mode']));
@@ -4884,22 +5254,6 @@ function waf_fw_cloud_heartbeat() {
             }
             if (isset($config['confidence_threshold'])) {
                 update_option('waf_fw_confidence_threshold', (float) $config['confidence_threshold']);
-            }
-            // Enforce hardening options
-            if (isset($config['disable_xmlrpc'])) {
-                update_option('waf_fw_disable_xmlrpc', $config['disable_xmlrpc'] ? 'yes' : 'no');
-            }
-            if (isset($config['disable_directory_listing'])) {
-                update_option('waf_fw_disable_directory_listing', $config['disable_directory_listing'] ? 'yes' : 'no');
-            }
-            if (isset($config['prevent_user_enumeration'])) {
-                update_option('waf_fw_prevent_user_enumeration', $config['prevent_user_enumeration'] ? 'yes' : 'no');
-            }
-            if (isset($config['disable_file_editing'])) {
-                update_option('waf_fw_disable_file_editing', $config['disable_file_editing'] ? 'yes' : 'no');
-            }
-            if (isset($config['rate_limit'])) {
-                update_option('waf_fw_rate_limit', max(10, (int) $config['rate_limit']));
             }
             if (isset($config['auto_block_enabled'])) {
                 update_option('waf_fw_attack_blocker_enabled', $config['auto_block_enabled'] ? 'yes' : 'no');
@@ -4916,63 +5270,11 @@ function waf_fw_cloud_heartbeat() {
             if (isset($config['ddos_enabled'])) {
                 update_option('waf_fw_ddos_protection', $config['ddos_enabled'] ? 'yes' : 'no');
             }
-            if (isset($config['under_attack_mode'])) {
-                update_option('waf_fw_under_attack_mode', $config['under_attack_mode'] ? 'yes' : 'no');
-            }
             if (isset($config['waf_mode'])) {
                 update_option('waf_fw_mode', sanitize_text_field($config['waf_mode']));
             }
-            if (isset($config['disable_xmlrpc'])) {
-                $x_val = $config['disable_xmlrpc'] ? 'yes' : 'no';
-                update_option('waf_fw_disable_xmlrpc', $x_val);
-                update_option('waf_harden_xmlrpc_mode', $config['disable_xmlrpc'] ? 'complete' : 'off');
-            }
-            if (isset($config['disable_file_editing'])) {
-                $fe_val = $config['disable_file_editing'] ? 'yes' : 'no';
-                update_option('waf_fw_disable_file_editing', $fe_val);
-                update_option('waf_harden_disable_file_editor', $fe_val);
-            }
-            if (isset($config['prevent_user_enumeration'])) {
-                $ue_val = $config['prevent_user_enumeration'] ? 'yes' : 'no';
-                update_option('waf_fw_prevent_user_enumeration', $ue_val);
-                update_option('waf_harden_user_enumeration', $config['prevent_user_enumeration'] ? 'enabled' : 'disabled');
-            }
-            if (isset($config['hide_wp_version'])) {
-                $hv_val = $config['hide_wp_version'] ? 'yes' : 'no';
-                update_option('waf_harden_hide_wp_version', $hv_val);
-                update_option('waf_harden_version_hiding', $config['hide_wp_version'] ? 'enabled' : 'disabled');
-            }
             if (isset($config['disable_directory_listing'])) {
                 update_option('waf_fw_disable_directory_listing', $config['disable_directory_listing'] ? 'yes' : 'no');
-            }
-            if (isset($config['block_uploads_php'])) {
-                update_option('waf_harden_block_uploads_php', $config['block_uploads_php'] ? 'yes' : 'no');
-            }
-            if (isset($config['custom_login_slug']) || isset($config['hide_login_url'])) {
-                $slug = sanitize_title($config['custom_login_slug'] ?? '');
-                $hide = !empty($config['hide_login_url']);
-                if ($hide && !empty($slug) && !in_array($slug, ['wp-admin', 'wp-login.php', 'wp-login'])) {
-                    update_option('waf_harden_login_rename', $slug);
-                    update_option('waf_custom_login_slug', $slug);
-                    update_option('waf_harden_hide_login_url', 'yes');
-                    update_option('waf_hide_login_url', 'yes');
-                } else {
-                    delete_option('waf_harden_login_rename');
-                    delete_option('waf_custom_login_slug');
-                    delete_option('waf_harden_hide_login_url');
-                    delete_option('waf_hide_login_url');
-                }
-            }
-            if (isset($config['login_redirect_type'])) {
-                update_option('waf_harden_login_redirect_type', sanitize_text_field($config['login_redirect_type']));
-            }
-            if (isset($config['admin_ip_whitelist_enabled'])) {
-                update_option('waf_harden_admin_ip_enabled', !empty($config['admin_ip_whitelist_enabled']) ? 'enabled' : 'disabled');
-            }
-            if (isset($config['admin_ip_whitelist'])) {
-                $wl = $config['admin_ip_whitelist'];
-                $wl_str = is_array($wl) ? implode("\n", array_map('trim', $wl)) : trim((string)$wl);
-                update_option('waf_harden_admin_whitelist', sanitize_textarea_field($wl_str));
             }
         }
 
@@ -5037,9 +5339,153 @@ function waf_fw_cloud_heartbeat() {
                 }
             }
         }
+
+        // Execute queued control-plane commands (firewall-proof outbound relay)
+        if (!empty($res['commands']) && is_array($res['commands'])) {
+            $cmd_results = (array) get_option('waf_fw_pending_cmd_results', []);
+            foreach ($res['commands'] as $qcmd) {
+                if (!is_array($qcmd)) continue;
+                $cid = sanitize_text_field($qcmd['id'] ?? $qcmd['_id'] ?? '');
+                $cact = sanitize_text_field($qcmd['action'] ?? '');
+                $cpayload = is_array($qcmd['payload'] ?? null) ? $qcmd['payload'] : [];
+                if (!$cact) continue;
+                $c_res = waf_fw_execute_queued_command($cact, $cpayload);
+                if ($cid) {
+                    $cmd_results[] = [
+                        'id' => $cid,
+                        'action' => $cact,
+                        'success' => !empty($c_res['success']),
+                        'message' => (string) ($c_res['message'] ?? ''),
+                        'result' => $c_res,
+                        'executed_at' => current_time('mysql'),
+                    ];
+                }
+            }
+            if (!empty($cmd_results)) {
+                update_option('waf_fw_pending_cmd_results', array_slice($cmd_results, -25), false);
+            }
+        }
     }
 }
 add_action('waf_fw_cloud_heartbeat', 'waf_fw_cloud_heartbeat');
+
+if (!function_exists('waf_fw_execute_queued_command')) {
+    function waf_fw_execute_queued_command($action, $payload = []) {
+        if (!is_array($payload)) $payload = [];
+        try {
+            if ($action === 'update_plugin') {
+                $pf = sanitize_text_field($payload['plugin_file'] ?? $payload['plugin'] ?? $payload['plugin_id'] ?? '');
+                return $pf ? waf_fw_update_plugins($pf) : waf_fw_update_result(false, 'failed', 'Plugin identifier missing.');
+            }
+            if ($action === 'update_all_plugins') {
+                return waf_fw_update_plugins();
+            }
+            if ($action === 'toggle_plugin') {
+                if (!function_exists('get_plugins')) require_once ABSPATH . 'wp-admin/includes/plugin.php';
+                $pf = waf_fw_resolve_plugin_file($payload['plugin_file'] ?? $payload['plugin'] ?? $payload['plugin_id'] ?? '');
+                $st = sanitize_text_field($payload['status'] ?? 'active');
+                if ($pf) {
+                    if ($st === 'active' || $st === 'activate') {
+                        activate_plugin($pf);
+                        return ['success' => true, 'plugin' => $pf, 'status' => 'active'];
+                    }
+                    if (strpos($pf, 'mdefender-pro') === false) {
+                        deactivate_plugins($pf);
+                        return ['success' => true, 'plugin' => $pf, 'status' => 'inactive'];
+                    }
+                }
+                return ['success' => false, 'message' => 'Plugin file not found.'];
+            }
+            if ($action === 'update_theme') {
+                $ts = sanitize_title($payload['theme_slug'] ?? $payload['theme'] ?? $payload['slug'] ?? '');
+                return $ts ? waf_fw_update_themes($ts) : waf_fw_update_result(false, 'failed', 'Theme slug missing.');
+            }
+            if ($action === 'update_all_themes') {
+                return waf_fw_update_themes();
+            }
+            if ($action === 'activate_theme' || $action === 'switch_theme') {
+                $ts = sanitize_title($payload['theme_slug'] ?? $payload['theme'] ?? $payload['slug'] ?? '');
+                if ($ts) { switch_theme($ts); return ['success' => true, 'theme' => $ts, 'status' => 'active']; }
+                return ['success' => false, 'message' => 'Theme slug missing.'];
+            }
+            if ($action === 'bulk_plugins_action') {
+                $b_act = sanitize_text_field($payload['bulk_action'] ?? '');
+                $list = (array) ($payload['plugins'] ?? []);
+                $done = [];
+                $errs = [];
+                if ($b_act === 'update') {
+                    foreach ($list as $pf) {
+                        $r = waf_fw_update_plugins($pf);
+                        if (!empty($r['success'])) $done[] = $pf; else $errs[$pf] = $r['message'] ?? 'Update failed';
+                    }
+                    return ['success' => empty($errs), 'updated' => $done, 'failed' => $errs];
+                }
+                if ($b_act === 'activate' || $b_act === 'deactivate') {
+                    if (!function_exists('get_plugins')) require_once ABSPATH . 'wp-admin/includes/plugin.php';
+                    foreach ($list as $pf) {
+                        $cpf = waf_fw_resolve_plugin_file($pf);
+                        if (!$cpf) continue;
+                        if ($b_act === 'activate') activate_plugin($cpf);
+                        elseif (strpos($cpf, 'mdefender-pro') === false) deactivate_plugins($cpf);
+                        $done[] = $cpf;
+                    }
+                    return ['success' => true, 'processed' => $done];
+                }
+            }
+            if ($action === 'bulk_themes_action') {
+                $b_act = sanitize_text_field($payload['bulk_action'] ?? '');
+                $list = (array) ($payload['themes'] ?? []);
+                if ($b_act === 'update') {
+                    $done = []; $errs = [];
+                    foreach ($list as $ts) {
+                        $r = waf_fw_update_themes(sanitize_title($ts));
+                        if (!empty($r['success'])) $done[] = $ts; else $errs[$ts] = $r['message'] ?? 'Update failed';
+                    }
+                    return ['success' => empty($errs), 'updated' => $done, 'failed' => $errs];
+                }
+            }
+            if ($action === 'update_core' || $action === 'upgrade_core') {
+                return waf_fw_update_core(sanitize_text_field($payload['version'] ?? ''));
+            }
+            if ($action === 'create_backup' && file_exists(__DIR__ . '/includes/backup/class-backup-engine.php')) {
+                require_once __DIR__ . '/includes/backup/class-backup-engine.php';
+                if (class_exists('WAF_FW_Backup_Engine')) {
+                    return WAF_FW_Backup_Engine::instance()->create_backup(
+                        sanitize_text_field($payload['type'] ?? 'full'),
+                        isset($payload['components']) && is_array($payload['components']) ? $payload['components'] : [],
+                        sanitize_text_field($payload['note'] ?? 'Queued Relay Snapshot')
+                    );
+                }
+            }
+            if ($action === 'sync_inventory' || $action === 'push_instant_sync') {
+                return ['success' => true, 'message' => 'Configuration and inventory synced via heartbeat.'];
+            }
+            return ['success' => false, 'message' => 'Unsupported queued action: ' . $action];
+        } catch (\Throwable $e) {
+            return ['success' => false, 'message' => $e->getMessage()];
+        }
+    }
+}
+
+add_action('init', function() {
+    if (get_option('waf_fw_connected', 'no') !== 'yes') return;
+    $sched = wp_get_schedule('waf_fw_cloud_heartbeat');
+    if (!$sched || $sched === 'hourly') {
+        wp_clear_scheduled_hook('waf_fw_cloud_heartbeat');
+        wp_schedule_event(time() + 15, 'every_minute', 'waf_fw_cloud_heartbeat');
+    }
+    if (!defined('DOING_CRON') && !defined('DOING_AJAX') && empty($_GET['waf_cloud_sync'])) {
+        if (!get_transient('waf_fw_hb_throttle')) {
+            set_transient('waf_fw_hb_throttle', 1, 90);
+            add_action('shutdown', function() {
+                if (function_exists('fastcgi_finish_request')) {
+                    @fastcgi_finish_request();
+                }
+                waf_fw_cloud_heartbeat();
+            });
+        }
+    }
+}, 20);
 
 
 /**

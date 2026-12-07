@@ -89,3 +89,37 @@ def test_dispatch_wp_sync_retries_on_401_and_301_and_connection_reset():
     assert calls[2][0] == "POST"
     assert calls[3][0] == "POST"
     assert calls[3][1].startswith("https://www.example-wp.org/")
+
+
+def test_dispatch_wp_sync_deduplicates_failed_scheme_and_caches_read():
+    from src.utils.wp_origin_client import _ORIGIN_COOLDOWN, _READ_CACHE, clear_origin_read_cache
+
+    _ENDPOINT_CACHE.clear()
+    _ORIGIN_COOLDOWN.clear()
+    _READ_CACHE.clear()
+
+    site = {
+        "_id": "site_cooldown_test",
+        "url": "https://reset-host.example.com",
+        "api_key": "k_1234567890",
+        "site_token": "t_1234567890",
+    }
+
+    calls = []
+
+    def always_reset(method, url, **kwargs):
+        calls.append((method, url))
+        raise requests.exceptions.ConnectionError("ConnectionResetError(104, 'Connection reset by peer')")
+
+    with patch("src.utils.wp_origin_client.requests.request", side_effect=always_reset):
+        res1 = dispatch_wp_sync(site, action="get_logs", method="GET", timeout=5.0)
+        count_after_first = len(calls)
+        res2 = dispatch_wp_sync(site, action="get_logs", method="GET", timeout=5.0)
+
+    assert res1["success"] is False
+    # Max 2 retries on https + 2 on http = 4 instead of 12
+    assert count_after_first <= 4
+    # Second poll immediately short-circuits on cooldown without hitting the host again
+    assert len(calls) == count_after_first
+    assert res2.get("cooldown_active") is True
+    clear_origin_read_cache(site["_id"])

@@ -892,7 +892,7 @@ Report Generated: ${new Date().toISOString()}`
   const fetchSecurityConfig = useCallback(async () => {
     try {
       setConfigLoading(true)
-      const res = await api.getUserSecurityConfig()
+      const res = await api.getUserSecurityConfig(selectedDdosSite)
       if (res?.config) {
         setSecurityConfig(prev => {
           const merged = { ...prev, ...res.config }
@@ -909,7 +909,7 @@ Report Generated: ${new Date().toISOString()}`
     } finally {
       setConfigLoading(false)
     }
-  }, [])
+  }, [selectedDdosSite])
 
   const fetchAutoBlocks = useCallback(async () => {
     try {

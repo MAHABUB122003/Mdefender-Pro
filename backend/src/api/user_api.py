@@ -1770,6 +1770,8 @@ class UserAPI:
                 user_scope.append({'domain': {'$in': user_domains}})
             conditions.append({'$or': user_scope})
 
+        origin_warning = None
+
         if website_id and website_id != 'all':
             target_ids = [website_id]
             target_domains = [website_id]
@@ -1845,10 +1847,13 @@ class UserAPI:
                                 'per_page': per_page,
                                 'total_pages': int(r_data.get('total_pages', max(1, (tot + per_page - 1) // per_page))),
                                 'logs': norm_logs,
-                                'source': 'wordpress_live'
+                                'source': 'wordpress_live',
+                                'origin_reachable': True,
                             })
-                except Exception:
-                    pass
+                    else:
+                        origin_warning = wp_res.get('message') or f"Direct origin connection unavailable for {target_site.get('domain') or website_id}."
+                except Exception as exc:
+                    origin_warning = str(exc)
 
             conditions.append({'$or': [
                 {'website_id': {'$in': target_ids}},
@@ -1877,9 +1882,6 @@ class UserAPI:
 
             connected_wp_sites = list(unique_connected_sites.values())
             if connected_wp_sites:
-                import requests
-                import urllib3
-                urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
                 from concurrent.futures import ThreadPoolExecutor, as_completed
 
                 all_remote_logs = []
@@ -1890,9 +1892,11 @@ class UserAPI:
                 remote_lifetime_blocked = []
                 remote_lifetime_allowed = []
                 total_remote_ips = 0
+                failed_site_warnings = []
 
                 def fetch_single_site_logs(site):
                     domain_name = site.get('domain') or site.get('name') or 'localhost'
+                    s_id = str(site.get('website_id') or site.get('_id', site.get('id', '')))
                     try:
                         req_params = {
                             'page': 1,
@@ -1917,9 +1921,9 @@ class UserAPI:
                         if wp_res.get('success'):
                             data = wp_res.get('raw') or wp_res.get('data') or {}
                             logs_list = data.get('logs', []) if isinstance(data, dict) else []
-                            s_id = str(site.get('_id', site.get('id', '')))
                             site_total = _parse_remote_count(data.get('total'))
                             return (
+                                True,
                                 logs_list,
                                 len(logs_list) if site_total is None else site_total,
                                 domain_name,
@@ -1930,16 +1934,34 @@ class UserAPI:
                                 _parse_remote_count(data.get('lifetime_total')),
                                 _parse_remote_count(data.get('lifetime_blocked')),
                                 _parse_remote_count(data.get('lifetime_allowed')),
+                                None,
                             )
-                    except Exception:
-                        pass
-                    return [], 0, domain_name, str(site.get('_id', site.get('id', ''))), None, None, None, None, None, None
+                        return (
+                            False, [], 0, domain_name, s_id, None, None, None, None, None, None,
+                            wp_res.get('message') or f"Failed to reach {domain_name}",
+                        )
+                    except Exception as exc:
+                        return False, [], 0, domain_name, s_id, None, None, None, None, None, None, str(exc)
 
                 with ThreadPoolExecutor(max_workers=min(10, len(connected_wp_sites))) as executor:
                     futures = [executor.submit(fetch_single_site_logs, s) for s in connected_wp_sites]
                     for fut in as_completed(futures):
                         try:
-                            s_logs, s_tot, s_dom, s_id, s_blk, s_all, s_ips, s_ltot, s_lblk, s_lall = fut.result()
+                            ok, s_logs, s_tot, s_dom, s_id, s_blk, s_all, s_ips, s_ltot, s_lblk, s_lall, s_err = fut.result()
+                            if not ok:
+                                if s_err:
+                                    failed_site_warnings.append(s_err)
+                                # Fallback to heartbeat ephemeral stream for this unreachable site
+                                hb_doc = self.db.live_site_events.find_one({'$or': [{'website_id': s_id}, {'domain': s_dom}]})
+                                if hb_doc:
+                                    s_logs = hb_doc.get('events') or []
+                                    s_tot = _parse_remote_count(hb_doc.get('total')) or len(s_logs)
+                                    s_blk = _parse_remote_count(hb_doc.get('total_blocked'))
+                                    s_all = _parse_remote_count(hb_doc.get('total_allowed'))
+                                    s_ips = _parse_remote_count(hb_doc.get('unique_ips'))
+                                    s_ltot = _parse_remote_count(hb_doc.get('lifetime_total'))
+                                    s_lblk = _parse_remote_count(hb_doc.get('lifetime_blocked'))
+                                    s_lall = _parse_remote_count(hb_doc.get('lifetime_allowed'))
                             total_remote_count += s_tot
                             remote_blocked_counts.append(s_blk)
                             remote_allowed_counts.append(s_all)
@@ -1959,6 +1981,9 @@ class UserAPI:
                             remote_lifetime_blocked.append(None)
                             remote_lifetime_allowed.append(None)
 
+                if failed_site_warnings:
+                    origin_warning = failed_site_warnings[0]
+
                 if all_remote_logs:
                     # Sort in memory by timestamp descending
                     all_remote_logs.sort(key=lambda x: str(x.get('timestamp', '')), reverse=True)
@@ -1966,7 +1991,7 @@ class UserAPI:
                     paged_logs = all_remote_logs[start_idx:start_idx + per_page]
                     tot = max(total_remote_count, len(all_remote_logs))
                     calc_u_ips = max(total_remote_ips, len(set(l.get('ip') for l in all_remote_logs if l.get('ip'))))
-                    return _return_cached({
+                    res_payload = {
                         'total': tot,
                         'retained_total': tot,
                         'lifetime_total': _sum_complete_remote_counts(remote_lifetime_totals),
@@ -1979,8 +2004,12 @@ class UserAPI:
                         'per_page': per_page,
                         'total_pages': max(1, (tot + per_page - 1) // per_page) if tot > 0 else 1,
                         'logs': paged_logs,
-                        'source': 'wordpress_fleet_live'
-                    })
+                        'source': 'wordpress_fleet_live' if not failed_site_warnings else 'wordpress_fleet_hybrid',
+                        'origin_reachable': not bool(failed_site_warnings),
+                    }
+                    if origin_warning:
+                        res_payload['origin_warning'] = origin_warning
+                    return _return_cached(res_payload)
 
         if status_filter:
             if status_filter in ('block', 'blocked'):
@@ -2025,14 +2054,34 @@ class UserAPI:
         live_stream_docs = []
         if website_id and website_id != 'all':
             target_ids_str = [str(tid) for tid in target_ids if tid]
-            live_stream_docs = list(self.db.live_site_events.find({'website_id': {'$in': target_ids_str}}))
+            live_stream_docs = list(self.db.live_site_events.find({
+                '$or': [
+                    {'website_id': {'$in': target_ids_str}},
+                    {'domain': {'$in': target_domains}},
+                ]
+            }))
         else:
             live_stream_docs = list(self.db.live_site_events.find({'$or': [{'user_id': user_id_str}, {'user_id': user_id_obj}]}))
             if not live_stream_docs and user_site_ids:
                 live_stream_docs = list(self.db.live_site_events.find({'website_id': {'$in': user_site_ids}}))
 
         all_live_events = []
+        has_filters = bool(status_filter or attack_type or ip_filter or search or date_from or date_to)
+        hb_retained_totals = []
+        hb_lifetime_totals = []
+        hb_lifetime_blocked = []
+        hb_lifetime_allowed = []
+        hb_total_blocked = []
+        hb_total_allowed = []
+        hb_unique_ips = []
         for l_doc in live_stream_docs:
+            hb_retained_totals.append(_parse_remote_count(l_doc.get('retained_total') or l_doc.get('total')))
+            hb_lifetime_totals.append(_parse_remote_count(l_doc.get('lifetime_total')))
+            hb_lifetime_blocked.append(_parse_remote_count(l_doc.get('lifetime_blocked')))
+            hb_lifetime_allowed.append(_parse_remote_count(l_doc.get('lifetime_allowed')))
+            hb_total_blocked.append(_parse_remote_count(l_doc.get('total_blocked')))
+            hb_total_allowed.append(_parse_remote_count(l_doc.get('total_allowed')))
+            hb_unique_ips.append(_parse_remote_count(l_doc.get('unique_ips')))
             for ev in l_doc.get('events', []):
                 if status_filter:
                     if status_filter in ('block', 'blocked', '403', 'threat', 'mitigated') and not _is_blocked_traffic_log(ev):
@@ -2054,18 +2103,33 @@ class UserAPI:
             tot = len(all_live_events)
             start_idx = (page - 1) * per_page
             paged_logs = all_live_events[start_idx:start_idx + per_page]
-            total_blocked = sum(1 for event in all_live_events if _is_blocked_traffic_log(event))
-            total_allowed = sum(1 for event in all_live_events if _is_allowed_traffic_log(event))
-            return _return_cached({
-                'total': tot,
-                'total_blocked': total_blocked,
-                'total_allowed': total_allowed,
+            calc_blocked = sum(1 for event in all_live_events if _is_blocked_traffic_log(event))
+            calc_allowed = sum(1 for event in all_live_events if _is_allowed_traffic_log(event))
+            ret_tot = _sum_complete_remote_counts(hb_retained_totals) if not has_filters else tot
+            tot_blk = _sum_complete_remote_counts(hb_total_blocked) if not has_filters else calc_blocked
+            tot_all = _sum_complete_remote_counts(hb_total_allowed) if not has_filters else calc_allowed
+            u_ips = _sum_complete_remote_counts(hb_unique_ips)
+            if u_ips is None:
+                u_ips = len(set(ev.get('ip') for ev in all_live_events if ev.get('ip')))
+            res_hb = {
+                'total': ret_tot if ret_tot is not None else tot,
+                'retained_total': ret_tot if ret_tot is not None else tot,
+                'lifetime_total': _sum_complete_remote_counts(hb_lifetime_totals),
+                'lifetime_blocked': _sum_complete_remote_counts(hb_lifetime_blocked),
+                'lifetime_allowed': _sum_complete_remote_counts(hb_lifetime_allowed),
+                'total_blocked': tot_blk if tot_blk is not None else calc_blocked,
+                'total_allowed': tot_all if tot_all is not None else calc_allowed,
+                'unique_ips': u_ips,
                 'page': page,
                 'per_page': per_page,
                 'total_pages': max(1, (tot + per_page - 1) // per_page),
                 'logs': paged_logs,
-                'source': 'live_stream_buffer'
-            })
+                'source': 'live_stream_buffer',
+                'origin_reachable': not bool(origin_warning),
+            }
+            if origin_warning:
+                res_hb['origin_warning'] = origin_warning
+            return _return_cached(res_hb)
 
         # Primary source: security_events (contains all requests: normal & blocked)
         source_collection = self.db.security_events
@@ -2143,7 +2207,7 @@ class UserAPI:
                 'country_code': log.get('country_code') or log.get('countryCode') or '',
                 'country': log.get('country') or log.get('country_name') or '',
             })
-        return _return_cached({
+        final_payload = {
             'total': total,
             'total_blocked': total_blocked,
             'total_allowed': total_allowed,
@@ -2151,7 +2215,11 @@ class UserAPI:
             'per_page': per_page,
             'total_pages': (total + per_page - 1) // per_page if total > 0 else 1,
             'logs': result_logs,
-        })
+            'origin_reachable': not bool(origin_warning),
+        }
+        if origin_warning:
+            final_payload['origin_warning'] = origin_warning
+        return _return_cached(final_payload)
 
     def get_user_rules(self, user):
         rules = []

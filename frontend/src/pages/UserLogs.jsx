@@ -391,7 +391,7 @@ export default function UserLogs() {
       if (document.visibilityState === 'visible' && page === 1 && !search) {
         fetchLogs(false);
       }
-    }, 4000);
+    }, 8000);
 
     return () => clearInterval(interval);
   }, [fetchLogs, page, search, autoPoll]);
@@ -738,6 +738,26 @@ export default function UserLogs() {
         boxShadow: '0 2px 8px rgba(0, 0, 0, 0.02)',
         position: 'relative'
       }}>
+        {logs?.origin_warning && (
+          <div style={{
+            marginBottom: '12px',
+            padding: '10px 14px',
+            borderRadius: '10px',
+            background: '#FFFBEB',
+            border: '1px solid #FDE68A',
+            color: '#92400E',
+            fontSize: '12.5px',
+            fontWeight: 600,
+            display: 'flex',
+            alignItems: 'center',
+            gap: '8px'
+          }}>
+            <AlertTriangle size={15} color="#D97706" style={{ flexShrink: 0 }} />
+            <span>
+              {logs.origin_warning} {logs.source === 'live_stream_buffer' ? 'Showing latest decentralized snapshot pushed by the site heartbeat.' : 'Waiting for next WordPress heartbeat sync.'}
+            </span>
+          </div>
+        )}
 
         <div style={{
           display: 'flex',
@@ -791,7 +811,7 @@ export default function UserLogs() {
                 boxShadow: '0 1px 3px rgba(11, 37, 34, 0.04)',
                 transition: 'all 0.15s ease'
               }}
-              title="Toggle automatic 4-second stream polling"
+              title="Toggle automatic 8-second stream polling"
             >
               <span style={{
                 width: '7px',
@@ -799,7 +819,7 @@ export default function UserLogs() {
                 borderRadius: '50%',
                 background: autoPoll ? '#10B981' : '#94A3B8'
               }} />
-              <span>{autoPoll ? 'Live Feed (4s)' : 'Feed Paused'}</span>
+              <span>{autoPoll ? 'Live Feed (8s)' : 'Feed Paused'}</span>
             </button>
 
             {/* Refresh Button */}

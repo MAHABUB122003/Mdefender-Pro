@@ -43,6 +43,31 @@ _ENDPOINT_CACHE_LOCK = threading.Lock()
 _ENDPOINT_CACHE: Dict[str, Tuple[str, float]] = {}
 _ENDPOINT_CACHE_TTL = 900.0  # 15 minutes
 
+# Per-origin transport cooldown so shared-host firewalls (CSF/Imunify360/Pro Cloudify)
+# are never hammered by rapid poll loops after a TCP/TLS connection reset.
+_COOLDOWN_LOCK = threading.Lock()
+_ORIGIN_COOLDOWN: Dict[str, Tuple[float, str]] = {}
+_ORIGIN_COOLDOWN_TTL = 25.0
+
+# Short-TTL read cache for idempotent GET/read queries (deduplicates concurrent UI widgets)
+_READ_CACHE_LOCK = threading.Lock()
+_READ_CACHE: Dict[str, Tuple[float, Dict[str, Any]]] = {}
+_READ_CACHE_TTL = 5.0
+_CACHEABLE_READ_ACTIONS = frozenset({
+    "get_stats",
+    "get_logs",
+    "posthack_get_status",
+    "get_backups",
+    "list_backups",
+    "get_database_status",
+    "get_environment_status",
+})
+
+# Short-lived session pool per host (idle < 3.5s stays safely under Keep-Alive: timeout=5)
+_SESSION_LOCK = threading.Lock()
+_ORIGIN_SESSIONS: Dict[str, Tuple[requests.Session, float]] = {}
+_SESSION_IDLE_TTL = 3.5
+
 _UNREACHABLE_SUFFIXES = (".local", ".internal", ".example.com", ".test", ".invalid")
 
 
@@ -224,7 +249,7 @@ def build_signed_headers(
     api_key: str,
     site_token: str,
     raw_body: str = "",
-    user_agent: str = "MDefender-Pro-CloudAction/4.5",
+    user_agent: str = "Mozilla/5.0 (compatible; MDefender-Pro/4.5; +https://mdefender-pro.crafix.tech)",
 ) -> Dict[str, str]:
     """Construct auth + HMAC-SHA256 headers with Connection: close."""
     ts = str(int(time.time()))
@@ -282,6 +307,100 @@ def _evict_cached_endpoint(cache_key: str) -> None:
     if cache_key:
         with _ENDPOINT_CACHE_LOCK:
             _ENDPOINT_CACHE.pop(cache_key, None)
+
+
+def _is_read_action(action: Optional[str], method_upper: str) -> bool:
+    if method_upper == "GET":
+        return True
+    if not action:
+        return False
+    return action in _CACHEABLE_READ_ACTIONS or action.startswith(("get_", "list_", "posthack_get_"))
+
+
+def _get_origin_host_key(base_url: str) -> str:
+    try:
+        return (urlparse(base_url).netloc or base_url).lower()
+    except Exception:
+        return base_url.lower()
+
+
+def _check_origin_cooldown(host_key: str) -> Optional[str]:
+    if not host_key:
+        return None
+    with _COOLDOWN_LOCK:
+        entry = _ORIGIN_COOLDOWN.get(host_key)
+        if not entry:
+            return None
+        until_ts, reason = entry
+        if time.monotonic() < until_ts:
+            return reason
+        _ORIGIN_COOLDOWN.pop(host_key, None)
+        return None
+
+
+def _set_origin_cooldown(host_key: str, reason: str, ttl: float = _ORIGIN_COOLDOWN_TTL) -> None:
+    if not host_key:
+        return
+    with _COOLDOWN_LOCK:
+        if len(_ORIGIN_COOLDOWN) > 5000:
+            _ORIGIN_COOLDOWN.clear()
+        _ORIGIN_COOLDOWN[host_key] = (time.monotonic() + ttl, reason)
+
+
+def _clear_origin_cooldown(host_key: str) -> None:
+    if host_key:
+        with _COOLDOWN_LOCK:
+            _ORIGIN_COOLDOWN.pop(host_key, None)
+
+
+def _make_read_cache_key(
+    cache_key: str,
+    action: Optional[str],
+    extra_params: Optional[Dict[str, Any]],
+) -> Optional[str]:
+    if not action or action not in _CACHEABLE_READ_ACTIONS:
+        return None
+    try:
+        ep_sig = json.dumps(extra_params or {}, sort_keys=True, default=str)
+    except Exception:
+        ep_sig = ""
+    return f"{cache_key}:{action}:{ep_sig}"
+
+
+def _get_read_cache(rk: Optional[str]) -> Optional[Dict[str, Any]]:
+    if not rk:
+        return None
+    with _READ_CACHE_LOCK:
+        entry = _READ_CACHE.get(rk)
+        if not entry:
+            return None
+        ts, val = entry
+        if time.monotonic() - ts > _READ_CACHE_TTL:
+            _READ_CACHE.pop(rk, None)
+            return None
+        return val
+
+
+def _set_read_cache(rk: Optional[str], val: Dict[str, Any]) -> None:
+    if not rk or not val.get("success"):
+        return
+    with _READ_CACHE_LOCK:
+        if len(_READ_CACHE) > 2000:
+            _READ_CACHE.clear()
+        _READ_CACHE[rk] = (time.monotonic(), val)
+
+
+def clear_origin_read_cache(site_id_or_url: Optional[str] = None) -> None:
+    """Clear short-TTL read cache & transport cooldown after writes."""
+    with _READ_CACHE_LOCK:
+        if not site_id_or_url:
+            _READ_CACHE.clear()
+        else:
+            prefix = f"{site_id_or_url}:"
+            for k in [k for k in _READ_CACHE if k.startswith(prefix)]:
+                _READ_CACHE.pop(k, None)
+    if site_id_or_url:
+        _clear_origin_cooldown(_get_origin_host_key(str(site_id_or_url)))
 
 
 def _extract_error_message(resp: requests.Response | httpx.Response) -> str:
@@ -342,6 +461,27 @@ def dispatch_wp_sync(
         }
 
     cache_key = str(site.get("_id") or site.get("id") or base_url)
+    host_key = _get_origin_host_key(base_url)
+    method_upper = method.upper()
+    is_read = _is_read_action(action, method_upper)
+    read_cache_key = _make_read_cache_key(cache_key, action, extra_params) if is_read else None
+
+    if read_cache_key:
+        cached_resp = _get_read_cache(read_cache_key)
+        if cached_resp is not None:
+            return cached_resp
+
+    if is_read:
+        cooldown_msg = _check_origin_cooldown(host_key)
+        if cooldown_msg:
+            return {
+                "success": False,
+                "error_type": "connection_error",
+                "status_code": None,
+                "cooldown_active": True,
+                "message": cooldown_msg,
+            }
+
     api_keys, site_tokens = resolve_wp_credentials(db, site, user=user)
 
     bases = _build_base_candidates(base_url)
@@ -353,7 +493,7 @@ def dispatch_wp_sync(
         bases.remove(cached_base)
         bases.insert(0, cached_base)
 
-    # Try primary credential pair first, and at most 2 fallback pairs if 401 occurs
+    # Try primary credential pair first, and at most 3 fallback pairs if 401 occurs
     cred_pairs: List[Tuple[str, str]] = []
     for ak in api_keys:
         for st in site_tokens:
@@ -365,8 +505,8 @@ def dispatch_wp_sync(
     last_status = None
     last_message = f"Could not connect to WordPress origin at {base_url}."
     had_auth_failure = False
+    failed_schemes = set()
 
-    method_upper = method.upper()
     connect_timeout = min(4.0, max(2.0, timeout * 0.4))
 
     for cred_idx, (api_key, site_token) in enumerate(cred_pairs):
@@ -405,6 +545,9 @@ def dispatch_wp_sync(
         bases_to_try = bases if cred_idx == 0 else bases[:2]
 
         for base_ep in bases_to_try:
+            ep_scheme = urlparse(base_ep).scheme.lower()
+            if ep_scheme in failed_schemes:
+                continue
             full_url = _build_full_url(base_ep, query_params)
             # Retry once on transient RemoteDisconnected / ConnectionReset
             for attempt in range(2):
@@ -442,13 +585,14 @@ def dispatch_wp_sync(
                         parsed = _parse_wp_json(resp)
                         if parsed is not None:
                             _set_cached_endpoint(cache_key, base_ep)
+                            _clear_origin_cooldown(host_key)
                             action_res = parsed.get("action_result")
                             inner_data = (
                                 parsed.get("data")
                                 if isinstance(parsed.get("data"), dict)
                                 else (action_res if isinstance(action_res, dict) else parsed)
                             )
-                            return {
+                            result = {
                                 "success": True,
                                 "status_code": 200,
                                 "endpoint": base_ep,
@@ -456,6 +600,11 @@ def dispatch_wp_sync(
                                 "action_result": action_res if isinstance(action_res, dict) else inner_data,
                                 "raw": parsed,
                             }
+                            if read_cache_key:
+                                _set_read_cache(read_cache_key, result)
+                            elif not is_read:
+                                clear_origin_read_cache(cache_key)
+                            return result
                         last_error_type = "invalid_response"
                         last_status = 200
                         last_message = "WordPress endpoint returned non-JSON HTML (plugin may be inactive or cached)."
@@ -477,6 +626,7 @@ def dispatch_wp_sync(
                 except requests.exceptions.Timeout:
                     last_error_type = "timeout"
                     last_message = f"WordPress origin '{base_url}' timed out after {timeout}s."
+                    failed_schemes.add(ep_scheme)
                     break
                 except (
                     requests.exceptions.ConnectionError,
@@ -484,13 +634,16 @@ def dispatch_wp_sync(
                 ) as exc:
                     err_str = str(exc)
                     if attempt == 0 and ("RemoteDisconnected" in err_str or "ConnectionReset" in err_str or "aborted" in err_str.lower()):
+                        time.sleep(0.15)
                         continue
                     last_error_type = "connection_error"
                     last_message = f"Connection error reaching '{base_url}': {err_str}"
+                    failed_schemes.add(ep_scheme)
                     break
                 except Exception as exc:
                     last_error_type = "connection_error"
                     last_message = f"Request failed for '{base_url}': {exc}"
+                    failed_schemes.add(ep_scheme)
                     break
 
             if had_auth_failure:
@@ -503,6 +656,8 @@ def dispatch_wp_sync(
         had_auth_failure = False
 
     _evict_cached_endpoint(cache_key)
+    if last_error_type in ("connection_error", "timeout"):
+        _set_origin_cooldown(host_key, last_message)
     return {
         "success": False,
         "error_type": last_error_type,
@@ -533,6 +688,27 @@ async def async_dispatch_wp_sync(
         }
 
     cache_key = str(site.get("_id") or site.get("id") or base_url)
+    host_key = _get_origin_host_key(base_url)
+    method_upper = method.upper()
+    is_read = _is_read_action(action, method_upper)
+    read_cache_key = _make_read_cache_key(cache_key, action, extra_params) if is_read else None
+
+    if read_cache_key:
+        cached_resp = _get_read_cache(read_cache_key)
+        if cached_resp is not None:
+            return cached_resp
+
+    if is_read:
+        cooldown_msg = _check_origin_cooldown(host_key)
+        if cooldown_msg:
+            return {
+                "success": False,
+                "error_type": "connection_error",
+                "status_code": None,
+                "cooldown_active": True,
+                "message": cooldown_msg,
+            }
+
     api_keys, site_tokens = resolve_wp_credentials(db, site, user=user)
 
     bases = _build_base_candidates(base_url)
@@ -555,8 +731,8 @@ async def async_dispatch_wp_sync(
     last_status = None
     last_message = f"Could not connect to WordPress origin at {base_url}."
     had_auth_failure = False
+    failed_schemes = set()
 
-    method_upper = method.upper()
     connect_timeout = min(4.0, max(2.0, timeout * 0.4))
     httpx_timeout = httpx.Timeout(timeout, connect=connect_timeout)
 
@@ -595,6 +771,9 @@ async def async_dispatch_wp_sync(
             bases_to_try = bases if cred_idx == 0 else bases[:2]
 
             for base_ep in bases_to_try:
+                ep_scheme = urlparse(base_ep).scheme.lower()
+                if ep_scheme in failed_schemes:
+                    continue
                 full_url = _build_full_url(base_ep, query_params)
                 for attempt in range(2):
                     try:
@@ -624,13 +803,14 @@ async def async_dispatch_wp_sync(
                             parsed = _parse_wp_json(resp)
                             if parsed is not None:
                                 _set_cached_endpoint(cache_key, base_ep)
+                                _clear_origin_cooldown(host_key)
                                 action_res = parsed.get("action_result")
                                 inner_data = (
                                     parsed.get("data")
                                     if isinstance(parsed.get("data"), dict)
                                     else (action_res if isinstance(action_res, dict) else parsed)
                                 )
-                                return {
+                                result = {
                                     "success": True,
                                     "status_code": 200,
                                     "endpoint": base_ep,
@@ -638,6 +818,11 @@ async def async_dispatch_wp_sync(
                                     "action_result": action_res if isinstance(action_res, dict) else inner_data,
                                     "raw": parsed,
                                 }
+                                if read_cache_key:
+                                    _set_read_cache(read_cache_key, result)
+                                elif not is_read:
+                                    clear_origin_read_cache(cache_key)
+                                return result
                             last_error_type = "invalid_response"
                             last_status = 200
                             last_message = "WordPress endpoint returned non-JSON HTML (plugin may be inactive or cached)."
@@ -658,16 +843,21 @@ async def async_dispatch_wp_sync(
                     except (httpx.TimeoutException, httpx.ConnectTimeout, httpx.ReadTimeout):
                         last_error_type = "timeout"
                         last_message = f"WordPress origin '{base_url}' timed out after {timeout}s."
+                        failed_schemes.add(ep_scheme)
                         break
                     except (httpx.RemoteProtocolError, httpx.ConnectError, httpx.ReadError) as exc:
                         if attempt == 0 and isinstance(exc, (httpx.RemoteProtocolError, httpx.ReadError)):
+                            import asyncio as _asyncio
+                            await _asyncio.sleep(0.15)
                             continue
                         last_error_type = "connection_error"
                         last_message = f"Connection error reaching '{base_url}': {exc}"
+                        failed_schemes.add(ep_scheme)
                         break
                     except Exception as exc:
                         last_error_type = "connection_error"
                         last_message = f"Request failed for '{base_url}': {exc}"
+                        failed_schemes.add(ep_scheme)
                         break
 
                 if had_auth_failure:
@@ -678,6 +868,8 @@ async def async_dispatch_wp_sync(
             had_auth_failure = False
 
     _evict_cached_endpoint(cache_key)
+    if last_error_type in ("connection_error", "timeout"):
+        _set_origin_cooldown(host_key, last_message)
     return {
         "success": False,
         "error_type": last_error_type,

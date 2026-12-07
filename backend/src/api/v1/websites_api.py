@@ -9194,7 +9194,7 @@ async def execute_remote_action(website_id: str, body: RemoteActionRequest, user
         if getattr(body, "enabled", None) is not None:
             extra_q["enabled"] = 1 if body.enabled else 0
 
-        act_timeout = 25.0 if ("install" in body.action or "update" in body.action) else 8.0
+        act_timeout = 45.0 if ("install" in body.action or "update" in body.action or "bulk_" in body.action) else 10.0
         dispatch_res = await async_dispatch_wp_sync(
             ws,
             action=body.action,
@@ -9233,7 +9233,24 @@ async def execute_remote_action(website_id: str, body: RemoteActionRequest, user
             else:
                 site_result["message"] = "WordPress origin did not return a valid action_result."
         else:
-            site_result["message"] = dispatch_res.get("message") or "Could not connect to WordPress origin."
+            err_msg = dispatch_res.get("message") or "Could not connect to WordPress origin."
+            if dispatch_res.get("error_type") in ("connection_error", "timeout"):
+                try:
+                    db.wp_command_queue.insert_one({
+                        "website_id": str(ws["_id"]),
+                        "user_id": str(user.get("id") or ""),
+                        "domain": ws.get("domain", ""),
+                        "action": body.action,
+                        "payload": action_payload,
+                        "status": "pending",
+                        "created_at": datetime.now(),
+                    })
+                    site_result["queued"] = True
+                    site_result["message"] = f"{err_msg} Command queued for automatic execution on next WordPress heartbeat."
+                except Exception:
+                    site_result["message"] = err_msg
+            else:
+                site_result["message"] = err_msg
 
         return site_result
 

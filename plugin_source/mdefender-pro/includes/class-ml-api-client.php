@@ -431,36 +431,86 @@ class WAF_FW_ML_Api_Client {
 
         $inventory = self::get_site_inventory();
 
+        $recent_logs = [];
+        $log_stats = [];
+        if (class_exists('WAF_FW_Logger')) {
+            try {
+                $logger = WAF_FW_Logger::instance();
+                $log_data = $logger->get_logs(['page' => 1, 'per_page' => 50]);
+                if (is_array($log_data)) {
+                    $log_stats = [
+                        'total' => (int) ($log_data['total'] ?? 0),
+                        'retained_total' => (int) ($log_data['retained_total'] ?? $log_data['total'] ?? 0),
+                        'lifetime_total' => (int) ($log_data['lifetime_total'] ?? 0),
+                        'lifetime_blocked' => (int) ($log_data['lifetime_blocked'] ?? 0),
+                        'lifetime_allowed' => (int) ($log_data['lifetime_allowed'] ?? 0),
+                        'total_blocked' => (int) ($log_data['total_blocked'] ?? 0),
+                        'total_allowed' => (int) ($log_data['total_allowed'] ?? 0),
+                        'unique_ips' => (int) ($log_data['unique_ips'] ?? 0),
+                    ];
+                    if (!empty($log_data['logs']) && is_array($log_data['logs'])) {
+                        foreach (array_slice($log_data['logs'], 0, 50) as $row) {
+                            $r = is_object($row) ? get_object_vars($row) : (array) $row;
+                            $recent_logs[] = [
+                                'id' => (string) ($r['id'] ?? ''),
+                                'ip' => (string) ($r['ip'] ?? ''),
+                                'country_code' => (string) ($r['country_code'] ?? ''),
+                                'url' => substr((string) ($r['url'] ?? '/'), 0, 300),
+                                'method' => (string) ($r['method'] ?? 'GET'),
+                                'attack_type' => (string) ($r['attack_type'] ?? 'Clean Traffic'),
+                                'confidence' => (float) ($r['confidence'] ?? 0.05),
+                                'status' => (string) ($r['status'] ?? 'allowed'),
+                                'status_code' => (int) ($r['status_code'] ?? 200),
+                                'rule_matched' => (string) ($r['rule_matched'] ?? ''),
+                                'user_agent' => substr((string) ($r['user_agent'] ?? ''), 0, 180),
+                                'created_at' => (string) ($r['created_at'] ?? ''),
+                            ];
+                        }
+                    }
+                }
+            } catch (\Throwable $e) {
+            }
+        }
+
+        $pending_cmd_results = get_option('waf_fw_pending_cmd_results', []);
+        if (!is_array($pending_cmd_results)) {
+            $pending_cmd_results = [];
+        }
+
         $payload = [
-            'api_key'        => $this->api_key,
-            'domain'         => $this->get_domain(),
-            'site_token'     => $this->site_token,
-            'plugin_version' => defined('WAF_FW_VERSION') ? WAF_FW_VERSION : '4.3.0',
-            'status'         => 'online',
-            'plugins'        => $inventory['plugins'] ?? [],
-            'themes'         => $inventory['themes'] ?? [],
-            'theme'          => $inventory['theme'] ?? '',
-            'hardening'      => $inventory['hardening'] ?? [],
-            'backups'        => $inventory['backups'] ?? [],
+            'api_key'         => $this->api_key,
+            'domain'          => $this->get_domain(),
+            'site_token'      => $this->site_token,
+            'plugin_version'  => defined('WAF_FW_VERSION') ? WAF_FW_VERSION : '4.3.0',
+            'status'          => 'online',
+            'plugins'         => $inventory['plugins'] ?? [],
+            'themes'          => $inventory['themes'] ?? [],
+            'theme'           => $inventory['theme'] ?? '',
+            'hardening'       => $inventory['hardening'] ?? [],
+            'backups'         => $inventory['backups'] ?? [],
+            'recent_logs'     => $recent_logs,
+            'log_stats'       => $log_stats,
+            'command_results' => $pending_cmd_results,
         ];
         if (!empty($stats) && is_array($stats)) {
             $payload['stats'] = $stats;
         }
-        $data = $this->request('POST', '/api/v1/wordpress/heartbeat', $payload, $timeout);
+        $data = $this->request('POST', '/api/v1/wordpress/heartbeat', $payload, max(6.0, (float) $timeout));
         if (is_array($data)) {
+            if (!empty($pending_cmd_results)) {
+                delete_option('waf_fw_pending_cmd_results');
+            }
             update_option('waf_fw_connected', 'yes');
             $this->apply_heartbeat_license_state($data);
             return $data;
         }
-        // Fallback retry without stats if backend version threw an error on stats parsing
-        if (!empty($stats)) {
-            unset($payload['stats']);
-            $fallback_data = $this->request('POST', '/api/v1/wordpress/heartbeat', $payload, $timeout);
-            if (is_array($fallback_data)) {
-                update_option('waf_fw_connected', 'yes');
-                $this->apply_heartbeat_license_state($fallback_data);
-                return $fallback_data;
-            }
+        // Fallback retry with compact payload if backend rejects larger body
+        unset($payload['stats'], $payload['recent_logs'], $payload['log_stats'], $payload['command_results']);
+        $fallback_data = $this->request('POST', '/api/v1/wordpress/heartbeat', $payload, $timeout);
+        if (is_array($fallback_data)) {
+            update_option('waf_fw_connected', 'yes');
+            $this->apply_heartbeat_license_state($fallback_data);
+            return $fallback_data;
         }
         if (in_array($this->last_status_code, [401, 403], true)) {
             update_option('waf_fw_connected', 'no');

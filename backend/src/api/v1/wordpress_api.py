@@ -246,6 +246,12 @@ class HeartbeatRequest(BaseModel):
 
     backups: list | None = None
 
+    recent_logs: list | None = None
+
+    log_stats: dict | None = None
+
+    command_results: list | None = None
+
 
 class AgentDisconnectRequest(BaseModel):
     api_key: str | None = None
@@ -667,6 +673,83 @@ async def heartbeat(body: HeartbeatRequest, request: Request):
     if body.plugin_version:
         updates["plugin_version"] = body.plugin_version
 
+    # Ephemeral Real-Time Log Stream Buffer (Single bounded doc per site - zero MongoDB bloat)
+    if body.recent_logs is not None or body.log_stats is not None:
+        try:
+            ls = body.log_stats if isinstance(body.log_stats, dict) else {}
+            rlogs = body.recent_logs if isinstance(body.recent_logs, list) else []
+            bounded_events = []
+            for idx, rl in enumerate(rlogs[:50]):
+                if not isinstance(rl, dict):
+                    continue
+                status_raw = str(rl.get("status") or "").strip().lower()
+                is_blk = status_raw in ("block", "blocked", "threat", "mitigated", "denied", "drop", "403") or int(rl.get("status_code") or 200) == 403
+                bounded_events.append({
+                    "id": str(rl.get("id") or f"hb_{idx}"),
+                    "ip": str(rl.get("ip") or ""),
+                    "url": str(rl.get("url") or "/"),
+                    "domain": body.domain,
+                    "website_id": str(website_id),
+                    "attack_type": str(rl.get("attack_type") or ("Blocked Threat" if is_blk else "Clean Traffic")),
+                    "status": "blocked" if is_blk else "allowed",
+                    "action": "block" if is_blk else "allow",
+                    "response_code": int(rl.get("status_code") or (403 if is_blk else 200)),
+                    "timestamp": str(rl.get("created_at") or datetime.now().strftime("%Y-%m-%d %H:%M:%S")),
+                    "confidence": float(rl.get("confidence") or (0.95 if is_blk else 0.05)),
+                    "method": str(rl.get("method") or "GET"),
+                    "user_agent": str(rl.get("user_agent") or ""),
+                    "rule_matched": str(rl.get("rule_matched") or ""),
+                    "country_code": str(rl.get("country_code") or ""),
+                })
+
+            live_doc_set = {
+                "website_id": str(website_id),
+                "user_id": str(user_id or ""),
+                "domain": body.domain,
+                "events": bounded_events,
+                "total": int(ls.get("total") or len(bounded_events)),
+                "retained_total": int(ls.get("retained_total") or ls.get("total") or len(bounded_events)),
+                "lifetime_total": ls.get("lifetime_total"),
+                "lifetime_blocked": ls.get("lifetime_blocked"),
+                "lifetime_allowed": ls.get("lifetime_allowed"),
+                "total_blocked": ls.get("total_blocked"),
+                "total_allowed": ls.get("total_allowed"),
+                "unique_ips": ls.get("unique_ips"),
+                "updated_at": datetime.now(),
+            }
+            db.live_site_events.update_one(
+                {"website_id": str(website_id)},
+                {"$set": live_doc_set},
+                upsert=True,
+            )
+            if ls.get("lifetime_total") is not None:
+                site_updates["total_requests"] = max(int(website.get("total_requests") or 0), int(ls.get("lifetime_total") or 0))
+            if ls.get("lifetime_blocked") is not None:
+                site_updates["total_blocked"] = max(int(website.get("total_blocked") or 0), int(ls.get("lifetime_blocked") or 0))
+        except Exception:
+            pass
+
+    if body.command_results and isinstance(body.command_results, list):
+        for cres in body.command_results:
+            if not isinstance(cres, dict):
+                continue
+            cid = str(cres.get("id") or "").strip()
+            if not cid:
+                continue
+            try:
+                q_cond = {"_id": ObjectId(cid)} if ObjectId.is_valid(cid) else {"_id": cid}
+                db.wp_command_queue.update_one(
+                    q_cond,
+                    {"$set": {
+                        "status": "completed" if cres.get("success") else "failed",
+                        "message": str(cres.get("message") or ""),
+                        "result": cres.get("result") if isinstance(cres.get("result"), dict) else {},
+                        "completed_at": datetime.now(),
+                    }}
+                )
+            except Exception:
+                pass
+
     if body.stats:
         updates["last_stats"] = body.stats
         today_str = datetime.now().strftime("%Y-%m-%d")
@@ -835,6 +918,18 @@ async def heartbeat(body: HeartbeatRequest, request: Request):
 
         "under_attack_mode": bool(website.get("under_attack_mode", False)),
 
+        "hold_press_enabled": bool(website.get("hold_press_enabled", u_cfg.get("hold_press_enabled", False))),
+
+        "hold_press_duration_ms": int(website.get("hold_press_duration_ms") or u_cfg.get("hold_press_duration_ms", 2000)),
+
+        "turnstile_enabled": bool(website.get("turnstile_enabled", u_cfg.get("turnstile_enabled", False))),
+
+        "turnstile_mode": str(website.get("turnstile_mode") or u_cfg.get("turnstile_mode", "site_wide")),
+
+        "turnstile_theme": str(website.get("turnstile_theme") or u_cfg.get("turnstile_theme", "auto")),
+
+        "bot_challenge_mode": str(website.get("bot_challenge_mode") or "hold_press"),
+
     }
 
 
@@ -979,6 +1074,27 @@ async def heartbeat(body: HeartbeatRequest, request: Request):
 
 
 
+    pending_commands = []
+    try:
+        q_cursor = list(
+            db.wp_command_queue.find(
+                {"website_id": str(website_id), "status": {"$in": ["pending", "dispatched"]}}
+            ).sort("created_at", 1).limit(10)
+        )
+        for qd in q_cursor:
+            qid = str(qd.get("_id", ""))
+            pending_commands.append({
+                "id": qid,
+                "action": qd.get("action", ""),
+                "payload": qd.get("payload") or {},
+            })
+            db.wp_command_queue.update_one(
+                {"_id": qd["_id"]},
+                {"$set": {"status": "dispatched", "dispatched_at": datetime.now()}},
+            )
+    except Exception:
+        pending_commands = []
+
     resp = {
 
         "status": "ok",
@@ -986,6 +1102,8 @@ async def heartbeat(body: HeartbeatRequest, request: Request):
         "config": config,
 
         "command": command,
+
+        "commands": pending_commands,
 
         "blacklist": blacklist,
 
@@ -1014,6 +1132,8 @@ async def heartbeat(body: HeartbeatRequest, request: Request):
         "config": config,
 
         "command": command,
+
+        "commands": pending_commands,
 
     }
 

@@ -746,7 +746,10 @@ export const api = {
   userResetStats: (data = {}) => apiCall('/api/user/reset-stats', { method: 'POST', body: JSON.stringify(data) }),
 
   // User Security Configuration & Attack Auto-Block Policies
-  getUserSecurityConfig: () => apiCall('/api/user/security-config'),
+  getUserSecurityConfig: (websiteId = '') => {
+    const q = websiteId && websiteId !== 'all' ? `?website_id=${encodeURIComponent(websiteId)}` : '';
+    return apiCall(`/api/user/security-config${q}`);
+  },
   updateUserSecurityConfig: (data) => apiCall('/api/user/security-config', { method: 'POST', body: JSON.stringify(data) }),
   get2FaConfig: (websiteId = 'all') => apiCall('/api/v1/security/2fa/config?website_id=' + encodeURIComponent(websiteId)),
   verify2Fa: (data) => apiCall('/api/v1/security/2fa/verify', { method: 'POST', body: JSON.stringify(data) }),

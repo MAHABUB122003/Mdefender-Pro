@@ -2859,10 +2859,32 @@ async def user_delete_country_block(request: Request, user: dict = Depends(verif
 
 @app.get("/api/user/security-config")
 @app.get("/api/v1/user/security-config")
-async def user_get_security_config(user: dict = Depends(verify_user_token_compat)):
+async def user_get_security_config(website_id: str = "", user: dict = Depends(verify_user_token_compat)):
     from src.security.attack_blocker import AttackBlocker
     ab = AttackBlocker(db)
-    config = ab.get_user_settings(user['_id'])
+    config = dict(ab.get_user_settings(user['_id']) or {})
+    wid = (website_id or "").strip()
+    if wid and wid != "all":
+        from bson import ObjectId
+        u_str = str(user.get('_id') or '')
+        u_conds = [{'user_id': u_str}]
+        if ObjectId.is_valid(u_str):
+            u_conds.append({'user_id': ObjectId(u_str)})
+        w_conds = [{'_id': wid}, {'id': wid}, {'domain': wid}]
+        if ObjectId.is_valid(wid):
+            w_conds.append({'_id': ObjectId(wid)})
+        site_doc = db.websites.find_one({'$and': [{'$or': w_conds}, {'$or': u_conds}]})
+        if site_doc:
+            for k in (
+                'hold_press_enabled', 'hold_press_duration_ms',
+                'turnstile_enabled', 'turnstile_mode', 'turnstile_theme',
+                'auto_block_enabled', 'rate_limit_per_minute', 'rate_limit_action',
+                'auto_block_threshold', 'auto_block_window_hours', 'auto_block_duration_hours',
+                'login_lockout_threshold', 'login_lockout_duration_minutes', 'login_lockout_scope',
+                'admin_bruteforce_protection', 'ddos_mitigation_enabled', 'under_attack_mode',
+            ):
+                if k in site_doc and site_doc[k] is not None:
+                    config[k] = site_doc[k]
     return {'status': 'success', 'config': config}
 
 
