@@ -5579,6 +5579,25 @@ if (!function_exists('waf_fw_execute_queued_command')) {
                     );
                 }
             }
+            if (in_array($action, ['posthack_terminate_sessions', 'posthack_regenerate_salts', 'posthack_force_password_reset', 'posthack_toggle_lockdown', 'posthack_audit_admins'], true) && class_exists('WAF_FW_PostHack_Recovery')) {
+                $rec = WAF_FW_PostHack_Recovery::instance();
+                if ($action === 'posthack_terminate_sessions') {
+                    return $rec->terminate_all_sessions(false);
+                }
+                if ($action === 'posthack_regenerate_salts') {
+                    return $rec->regenerate_security_salts();
+                }
+                if ($action === 'posthack_force_password_reset') {
+                    return $rec->force_global_password_reset(sanitize_text_field($payload['scope'] ?? 'admins'));
+                }
+                if ($action === 'posthack_toggle_lockdown') {
+                    $enable = !empty($payload['enable']) && $payload['enable'] !== '0' && $payload['enable'] !== 'false';
+                    return $rec->toggle_emergency_lockdown($enable);
+                }
+                if ($action === 'posthack_audit_admins') {
+                    return $rec->audit_administrator_security();
+                }
+            }
             if ($action === 'sync_inventory' || $action === 'push_instant_sync') {
                 return ['success' => true, 'message' => 'Configuration and inventory synced via heartbeat.'];
             }
@@ -5598,7 +5617,7 @@ add_action('init', function() {
     }
     if (!defined('DOING_CRON') && !defined('DOING_AJAX') && empty($_GET['waf_cloud_sync'])) {
         if (!get_transient('waf_fw_hb_throttle')) {
-            set_transient('waf_fw_hb_throttle', 1, 90);
+            set_transient('waf_fw_hb_throttle', 1, 30);
             add_action('shutdown', function() {
                 if (function_exists('fastcgi_finish_request')) {
                     @fastcgi_finish_request();

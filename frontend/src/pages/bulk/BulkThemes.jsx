@@ -337,7 +337,10 @@ export default function BulkThemes() {
         theme_slug: theme.slug || theme.id
       })
       requireFleetActionSuccess(res)
-      showToast(`"${theme.name}" is now the ACTIVE frontend theme!`)
+      const isQueued = Array.isArray(res?.data?.results) && res.data.results.every(r => r?.queued && !r?.success)
+      showToast(isQueued
+        ? `Theme switch to "${theme.name}" queued for next WordPress heartbeat.`
+        : `"${theme.name}" is now the ACTIVE frontend theme!`)
       if (res?.data?.websites) {
         updateFleetWebsites(res.data.websites)
       } else {

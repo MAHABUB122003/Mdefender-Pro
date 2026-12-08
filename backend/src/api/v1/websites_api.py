@@ -9239,15 +9239,10 @@ async def execute_remote_action(website_id: str, body: RemoteActionRequest, user
             err_msg = dispatch_res.get("message") or "Could not connect to WordPress origin."
             if dispatch_res.get("error_type") in ("connection_error", "timeout"):
                 try:
-                    db.wp_command_queue.insert_one({
-                        "website_id": str(ws["_id"]),
-                        "user_id": str(user.get("id") or ""),
-                        "domain": ws.get("domain", ""),
-                        "action": body.action,
-                        "payload": action_payload,
-                        "status": "pending",
-                        "created_at": datetime.now(),
-                    })
+                    _queue_wp_command(db, ws, str(user.get("id") or ""), body.action, action_payload)
+                    if site_updates:
+                        db.websites.update_one({"_id": ws["_id"]}, {"$set": site_updates})
+                        ws.update(site_updates)
                     site_result["queued"] = True
                     site_result["message"] = f"{err_msg} Command queued for automatic execution on next WordPress heartbeat."
                 except Exception:
@@ -9302,6 +9297,49 @@ async def execute_remote_action(website_id: str, body: RemoteActionRequest, user
 # Persistent Connection Pool & Endpoint Cache for Ultra-Fast Resilient Fleet Operations
 _posthack_session = None
 _posthack_endpoint_cache = {}
+
+
+def _has_recent_heartbeat(ws: dict, max_age_sec: int = 900) -> bool:
+    """Return True when the WordPress plugin checked in recently via outbound heartbeat."""
+    hb = ws.get("last_heartbeat") if isinstance(ws, dict) else None
+    if not hb:
+        return False
+    try:
+        if isinstance(hb, str):
+            hb = datetime.fromisoformat(hb.replace("Z", "+00:00"))
+        now_ref = datetime.now(hb.tzinfo) if getattr(hb, "tzinfo", None) else datetime.now()
+        return (now_ref - hb).total_seconds() <= max_age_sec
+    except Exception:
+        return False
+
+
+def _queue_wp_command(db, ws: dict, user_id: str, action: str, payload: dict) -> None:
+    """Queue a WordPress command for heartbeat relay execution, superseding stale duplicates."""
+    wid_str = str(ws.get("_id") or ws.get("id") or "")
+    supersede_q = None
+    if action in ("activate_theme", "switch_theme"):
+        supersede_q = {"website_id": wid_str, "action": {"$in": ["activate_theme", "switch_theme"]}, "status": {"$in": ["pending", "dispatched"]}}
+    elif action == "toggle_plugin" and (payload.get("plugin_file") or payload.get("plugin_id")):
+        pf = payload.get("plugin_file") or payload.get("plugin_id")
+        supersede_q = {
+            "website_id": wid_str,
+            "action": "toggle_plugin",
+            "status": {"$in": ["pending", "dispatched"]},
+            "$or": [{"payload.plugin_file": pf}, {"payload.plugin_id": pf}],
+        }
+    elif action.startswith("posthack_"):
+        supersede_q = {"website_id": wid_str, "action": action, "status": {"$in": ["pending", "dispatched"]}}
+    if supersede_q:
+        db.wp_command_queue.update_many(supersede_q, {"$set": {"status": "superseded", "superseded_at": datetime.now()}})
+    db.wp_command_queue.insert_one({
+        "website_id": wid_str,
+        "user_id": str(user_id or ""),
+        "domain": ws.get("domain", ""),
+        "action": action,
+        "payload": payload or {},
+        "status": "pending",
+        "created_at": datetime.now(),
+    })
 
 def _get_posthack_session():
     global _posthack_session
@@ -9459,9 +9497,11 @@ async def get_website_posthack_status(website_id: str, user=Depends(get_current_
         any_success = False
 
         for ws, res in raw_results:
-            if res.get("success"):
+            d = res.get("data") if res.get("success") else None
+            if not d and res.get("error_type") in ("connection_error", "timeout") and _has_recent_heartbeat(ws) and isinstance(ws.get("last_posthack_status"), dict):
+                d = ws.get("last_posthack_status")
+            if isinstance(d, dict) and (res.get("success") or d):
                 any_success = True
-                d = res.get("data") or {}
                 total_sessions += int(d.get("active_sessions_count") or 0)
                 if d.get("lockdown_active"):
                     any_lockdown = True
@@ -9509,13 +9549,22 @@ async def get_website_posthack_status(website_id: str, user=Depends(get_current_
 
     cached = website.get("last_posthack_status")
     if cached and isinstance(cached, dict):
-        cached["offline"] = True
-        cached["reachable"] = False
-        cached["message"] = f"Displaying last synchronized snapshot. {err_detail}"
+        relay_ok = res.get("error_type") in ("connection_error", "timeout") and _has_recent_heartbeat(website)
+        cached_out = dict(cached)
+        if relay_ok:
+            cached_out["offline"] = False
+            cached_out["reachable"] = True
+            cached_out["connected_via"] = "heartbeat_relay"
+            cached_out["origin_warning"] = err_detail
+            cached_out["message"] = "Connected via WordPress Heartbeat Relay (inbound host firewall active)."
+        else:
+            cached_out["offline"] = True
+            cached_out["reachable"] = False
+            cached_out["message"] = f"Displaying last synchronized snapshot. {err_detail}"
         return success({
             "website_id": website_id,
             "domain": website.get("domain", ""),
-            "status": cached
+            "status": cached_out
         })
 
     return success({
@@ -9602,17 +9651,42 @@ async def execute_posthack_action(website_id: str, body: PostHackActionRequest, 
 
     def do_action(ws):
         wp_res = _dispatch_wp_posthack(ws, wp_action, extra, timeout=8.0)
+        if wp_res.get("success"):
+            return {
+                "website_id": str(ws.get("_id")),
+                "domain": ws.get("domain", "") or ws.get("url", ""),
+                "success": True,
+                "queued": False,
+                "result": wp_res.get("data") or wp_res,
+            }
+        if wp_res.get("error_type") in ("connection_error", "timeout"):
+            try:
+                _queue_wp_command(db, ws, str(user.get("id") or user.get("_id") or ""), wp_action, extra)
+                return {
+                    "website_id": str(ws.get("_id")),
+                    "domain": ws.get("domain", "") or ws.get("url", ""),
+                    "success": False,
+                    "queued": True,
+                    "result": {
+                        "queued": True,
+                        "message": f"{wp_res.get('message') or 'Origin unreachable.'} Command queued for automatic execution on next WordPress heartbeat.",
+                    },
+                }
+            except Exception:
+                pass
         return {
             "website_id": str(ws.get("_id")),
             "domain": ws.get("domain", "") or ws.get("url", ""),
-            "success": wp_res.get("success", False),
-            "result": wp_res.get("data") or wp_res
+            "success": False,
+            "queued": False,
+            "result": wp_res.get("data") or wp_res,
         }
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=min(len(websites), 10)) as executor:
         results = list(executor.map(do_action, websites))
 
     success_count = sum(1 for r in results if r.get("success"))
+    queued_count = sum(1 for r in results if r.get("queued"))
     total_count = len(results)
 
     from src.auth.audit_service import AuditService
@@ -9621,19 +9695,26 @@ async def execute_posthack_action(website_id: str, body: PostHackActionRequest, 
             user_id=str(user.get("id") or user.get("_id") or "system"),
             action=f"posthack_{body.action}",
             ip_address="system",
-            details={"website_id": website_id, "action": body.action, "results_count": len(results), "success_count": success_count}
+            details={"website_id": website_id, "action": body.action, "results_count": len(results), "success_count": success_count, "queued_count": queued_count}
         )
     except Exception:
         pass
 
     action_clean_label = body.action.replace('_', ' ')
-    resp_msg = f"Successfully executed {action_clean_label} across {success_count} of {total_count} sites." if success_count > 0 else "Failed to connect to WordPress sites"
+    if success_count > 0:
+        resp_msg = f"Successfully executed {action_clean_label} across {success_count} of {total_count} sites."
+    elif queued_count > 0:
+        resp_msg = f"{action_clean_label.title()} queued for {queued_count} site(s) and will execute on the next WordPress heartbeat."
+    else:
+        resp_msg = "Failed to connect to WordPress sites"
 
     return success({
-        "status": "success" if success_count > 0 else "warning",
-        "success": success_count > 0,
+        "status": "success" if (success_count > 0 or queued_count > 0) else "warning",
+        "success": success_count > 0 or queued_count > 0,
+        "queued": queued_count > 0 and success_count == 0,
         "action": body.action,
         "success_count": success_count,
+        "queued_count": queued_count,
         "total_count": total_count,
         "message": resp_msg,
         "results": results

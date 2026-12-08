@@ -249,9 +249,9 @@ def build_signed_headers(
     api_key: str,
     site_token: str,
     raw_body: str = "",
-    user_agent: str = "Mozilla/5.0 (compatible; MDefender-Pro/4.5; +https://mdefender-pro.crafix.tech)",
+    user_agent: str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
 ) -> Dict[str, str]:
-    """Construct auth + HMAC-SHA256 headers with Connection: close."""
+    """Construct auth + HMAC-SHA256 headers with browser-compatible Accept headers and Connection: close."""
     ts = str(int(time.time()))
     nonce = secrets.token_hex(16)
     secret = api_key or site_token or ""
@@ -262,7 +262,8 @@ def build_signed_headers(
     )
     headers = {
         "Content-Type": "application/json",
-        "Accept": "application/json",
+        "Accept": "application/json, text/plain, */*",
+        "Accept-Language": "en-US,en;q=0.9",
         "User-Agent": user_agent,
         "Connection": "close",
         "Cache-Control": "no-cache, no-store",

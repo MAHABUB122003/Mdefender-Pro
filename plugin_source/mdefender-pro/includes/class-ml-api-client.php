@@ -477,6 +477,14 @@ class WAF_FW_ML_Api_Client {
             $pending_cmd_results = [];
         }
 
+        $posthack_status = null;
+        if (class_exists('WAF_FW_PostHack_Recovery')) {
+            try {
+                $posthack_status = WAF_FW_PostHack_Recovery::instance()->get_status_overview();
+            } catch (\Throwable $e) {
+            }
+        }
+
         $payload = [
             'api_key'         => $this->api_key,
             'domain'          => $this->get_domain(),
@@ -492,6 +500,9 @@ class WAF_FW_ML_Api_Client {
             'log_stats'       => $log_stats,
             'command_results' => $pending_cmd_results,
         ];
+        if (is_array($posthack_status)) {
+            $payload['posthack_status'] = $posthack_status;
+        }
         if (!empty($stats) && is_array($stats)) {
             $payload['stats'] = $stats;
         }

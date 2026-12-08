@@ -246,6 +246,8 @@ class HeartbeatRequest(BaseModel):
 
     backups: list | None = None
 
+    posthack_status: dict | None = None
+
     recent_logs: list | None = None
 
     log_stats: dict | None = None
@@ -672,6 +674,10 @@ async def heartbeat(body: HeartbeatRequest, request: Request):
 
     if body.plugin_version:
         updates["plugin_version"] = body.plugin_version
+
+    if body.posthack_status is not None and isinstance(body.posthack_status, dict):
+        updates["last_posthack_status"] = body.posthack_status
+        site_updates["last_posthack_status"] = body.posthack_status
 
     # Ephemeral Real-Time Log Stream Buffer (Single bounded doc per site - zero MongoDB bloat)
     if body.recent_logs is not None or body.log_stats is not None:

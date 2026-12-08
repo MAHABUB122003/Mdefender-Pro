@@ -183,11 +183,11 @@ export default function BulkPostHack() {
         const successCount = results.filter(r => {
           if (r.status !== 'fulfilled') return false
           const resVal = r.value?.data || r.value
-          return resVal?.success !== false && (!resVal?.results || resVal.results.every(x => x.success !== false))
+          return resVal?.success !== false && (!resVal?.results || resVal.results.every(x => x.success !== false || x.queued === true))
         }).length
 
         if (successCount > 0) {
-          showToast(`Successfully executed "${actionLabel}" across ${successCount} of ${validTargets.length} fleet websites!`)
+          showToast(`"${actionLabel}" applied or queued across ${successCount} of ${validTargets.length} fleet websites!`)
         } else {
           showToast(`Action "${actionLabel}" could not connect to origin sites. Check site reachability.`, true)
         }
@@ -195,7 +195,7 @@ export default function BulkPostHack() {
         const singleSite = validTargets[0]
         const res = await api.executePostHackAction(singleSite.id || singleSite._id, action, payload)
         const resultObj = res?.data || res
-        const isSuccess = resultObj?.results?.every(r => r.success !== false) ?? (resultObj?.status === 'success' || resultObj?.success)
+        const isSuccess = resultObj?.results?.every(r => r.success !== false || r.queued === true) ?? (resultObj?.status === 'success' || resultObj?.success)
 
         if (isSuccess) {
           showToast(resultObj?.results?.[0]?.result?.message || resultObj?.message || `Successfully executed ${actionLabel}.`)
@@ -479,11 +479,11 @@ export default function BulkPostHack() {
                 fontWeight: 700,
                 padding: '3px 8px',
                 borderRadius: '12px',
-                background: statusData?.reachable === false ? '#FEF2F2' : '#ECFDF5',
-                color: statusData?.reachable === false ? '#DC2626' : '#059669',
-                border: `1px solid ${statusData?.reachable === false ? '#FECACA' : '#A7F3D0'}`
+                background: statusData?.reachable === false ? '#FEF2F2' : (statusData?.connected_via === 'heartbeat_relay' ? '#FEF3C7' : '#ECFDF5'),
+                color: statusData?.reachable === false ? '#DC2626' : (statusData?.connected_via === 'heartbeat_relay' ? '#B45309' : '#059669'),
+                border: `1px solid ${statusData?.reachable === false ? '#FECACA' : (statusData?.connected_via === 'heartbeat_relay' ? '#FCD34D' : '#A7F3D0')}`
               }}>
-                {statusData?.reachable === false ? 'Offline / Unreachable' : (statusData ? 'Online & Protected' : 'Checking status...')}
+                {statusData?.reachable === false ? 'Offline / Unreachable' : (statusData?.connected_via === 'heartbeat_relay' ? 'Connected via Heartbeat Relay' : (statusData ? 'Online & Protected' : 'Checking status...'))}
               </span>
             )}
           </div>
