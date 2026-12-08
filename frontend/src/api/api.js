@@ -142,8 +142,9 @@ async function apiCall(endpoint, options = {}) {
   }
 
   const isBackupOp = endpoint.includes('/backups');
-  const isAuthOrHeavy = isBackupOp || endpoint.includes('/auth/') || endpoint.includes('/scan') || endpoint.includes('/blacklist') || endpoint.includes('/sync');
-  const defaultTimeout = isBackupOp ? 300000 : (isAuthOrHeavy ? 60000 : 25000);
+  const isLongWpOp = isBackupOp || endpoint.includes('/safe-updates/run') || endpoint.includes('/remote-action');
+  const isAuthOrHeavy = isLongWpOp || endpoint.includes('/auth/') || endpoint.includes('/scan') || endpoint.includes('/blacklist') || endpoint.includes('/sync') || endpoint.includes('/post-hack') || endpoint.includes('/hardening') || endpoint.includes('/database');
+  const defaultTimeout = isBackupOp ? 300000 : (isLongWpOp ? 90000 : (isAuthOrHeavy ? 60000 : 25000));
   const { skipAuthRedirect, timeout = defaultTimeout, ...fetchOptions } = options;
 
   const controller = new AbortController();

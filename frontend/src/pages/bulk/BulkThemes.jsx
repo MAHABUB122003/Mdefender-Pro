@@ -110,7 +110,10 @@ export default function BulkThemes() {
       if (Array.isArray(siteThemes) && siteThemes.length > 0) {
         siteThemes.forEach(t => {
           const key = t.slug || t.id || t.name
-          const isActive = !!(t.is_active || t.active || (activeThemeName && (t.name === activeThemeName || t.slug === activeThemeName)))
+          const normActive = activeThemeName.trim().toLowerCase()
+          const isActive = typeof t.is_active === 'boolean'
+            ? t.is_active
+            : !!(t.active || t.status === 'active' || (normActive && (String(t.name || '').trim().toLowerCase() === normActive || String(t.slug || '').trim().toLowerCase() === normActive)))
 
           if (themesMap.has(key)) {
             const existing = themesMap.get(key)
@@ -312,9 +315,11 @@ export default function BulkThemes() {
   }
 
   // Activate theme
-  const handleActivateTheme = async (id) => {
+  const handleActivateTheme = async (idOrTheme) => {
+    const id = typeof idOrTheme === 'object' && idOrTheme !== null ? idOrTheme.id : idOrTheme
     const theme = themes.find(t => t.id === id)
     if (!theme) return
+    const previousThemes = themes
     setActionLoadingId(id)
 
     // Instant zero-lag optimistic state update
@@ -335,8 +340,11 @@ export default function BulkThemes() {
       showToast(`"${theme.name}" is now the ACTIVE frontend theme!`)
       if (res?.data?.websites) {
         updateFleetWebsites(res.data.websites)
+      } else {
+        await fetchFleet(true)
       }
     } catch (err) {
+      setThemes(previousThemes)
       await fetchFleet(true)
       showToast(err?.message || `Could not activate "${theme.name}" on WordPress.`, true)
     } finally {
@@ -1310,7 +1318,7 @@ export default function BulkThemes() {
                     <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
                       {theme.updateAvailable && (
                         <button
-                          onClick={() => handleSafeUpdate(theme)}
+                          onClick={() => handleSafeUpdateTheme(theme)}
                           disabled={isActionLoading}
                           style={{
                             background: '#0B2522',
@@ -1333,7 +1341,7 @@ export default function BulkThemes() {
 
                       {!isActive ? (
                         <button
-                          onClick={() => handleActivateTheme(theme)}
+                          onClick={() => handleActivateTheme(theme.id)}
                           disabled={isActionLoading}
                           style={{
                             background: '#0B2522',
@@ -1413,7 +1421,7 @@ export default function BulkThemes() {
                               <button
                                 onClick={() => {
                                   setOpenMenuId(null)
-                                  handleSafeUpdate(theme)
+                                  handleSafeUpdateTheme(theme)
                                 }}
                                 style={{
                                   width: '100%',

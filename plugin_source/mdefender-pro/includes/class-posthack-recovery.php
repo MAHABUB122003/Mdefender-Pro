@@ -332,6 +332,9 @@ class WAF_FW_PostHack_Recovery {
         if (isset($_GET['waf_cloud_sync']) || isset($_POST['waf_cloud_sync']) || isset($_GET['waf_sync'])) {
             return;
         }
+        if (function_exists('waf_fw_verify_internal_probe') && waf_fw_verify_internal_probe()) {
+            return;
+        }
         if (is_admin() || (isset($GLOBALS['pagenow']) && in_array($GLOBALS['pagenow'], ['wp-login.php', 'wp-register.php']))) {
             return;
         }

@@ -9049,9 +9049,11 @@ async def execute_remote_action(website_id: str, body: RemoteActionRequest, user
         elif body.action in ("activate_theme", "switch_theme"):
             cur_t = list(ws.get("themes") or [])
             active_name = ""
+            norm_target = (target_tslug or "").strip().lower()
             for t in cur_t:
-                ts = t.get("slug") or t.get("id") or ""
-                if target_tslug and (ts == target_tslug or target_tslug in ts or ts in target_tslug):
+                ts = str(t.get("slug") or t.get("id") or "").strip().lower()
+                t_name = str(t.get("name") or "").strip().lower()
+                if norm_target and (ts == norm_target or t_name == norm_target):
                     t["active"] = True
                     t["is_active"] = True
                     t["status"] = "active"
@@ -9063,6 +9065,7 @@ async def execute_remote_action(website_id: str, body: RemoteActionRequest, user
             site_updates["themes"] = cur_t
             if active_name:
                 site_updates["theme"] = active_name
+                site_updates["wordpress_connection.theme"] = active_name
         elif body.action in ("update_theme", "update_all_themes"):
             cur_t = list(ws.get("themes") or [])
             for t in cur_t:
@@ -9257,10 +9260,13 @@ async def execute_remote_action(website_id: str, body: RemoteActionRequest, user
     # Process all websites concurrently without blocking event loop
     results = await asyncio.gather(*[process_site(ws, None) for ws in websites])
 
-    # 3. Clear dashboard cache so subsequent queries get live data
+    # 3. Clear dashboard & origin read caches so subsequent queries get live data
     try:
         from src.api.user_api import UserAPI
+        from src.utils.wp_origin_client import clear_origin_read_cache
         UserAPI._stats_cache.clear()
+        for ws in websites:
+            clear_origin_read_cache(ws.get("url") or ws.get("domain"))
     except Exception:
         pass
 
@@ -12285,6 +12291,44 @@ async def run_safe_update_pipeline(website_id: str, body: SafeUpdateRequest, use
         result_data["failure_reason"] = res.get("message") or "Failed to connect to origin WordPress agent."
 
     result_data.setdefault("success", result_data.get("status") in ("verified_clean", "no_update"))
+    if result_data.get("success"):
+        try:
+            target_norm = str(body.target_file or body.target_slug or "").strip().lower()
+            ws_updates = {}
+            if body.target_type == "plugin":
+                cur_p = list(ws.get("plugins") or [])
+                changed = False
+                for p in cur_p:
+                    pf = str(p.get("file") or "").strip().lower()
+                    ps = str(p.get("slug") or p.get("id") or "").strip().lower()
+                    if target_norm and (pf == target_norm or ps == target_norm or (pf and pf.split("/")[0] == target_norm)):
+                        p["update_available"] = False
+                        if p.get("new_version"):
+                            p["version"] = p["new_version"]
+                        changed = True
+                if changed:
+                    ws_updates["plugins"] = cur_p
+            elif body.target_type == "theme":
+                cur_t = list(ws.get("themes") or [])
+                changed = False
+                for t in cur_t:
+                    ts = str(t.get("slug") or t.get("id") or "").strip().lower()
+                    tn = str(t.get("name") or "").strip().lower()
+                    if target_norm and (ts == target_norm or tn == target_norm):
+                        t["update_available"] = False
+                        if t.get("new_version"):
+                            t["version"] = t["new_version"]
+                        changed = True
+                if changed:
+                    ws_updates["themes"] = cur_t
+            if ws_updates:
+                db.websites.update_one({"_id": ws["_id"]}, {"$set": ws_updates})
+            from src.api.user_api import UserAPI
+            from src.utils.wp_origin_client import clear_origin_read_cache
+            UserAPI._stats_cache.clear()
+            clear_origin_read_cache(ws.get("url") or ws.get("domain"))
+        except Exception:
+            pass
     result_data["history_persisted"] = False
     try:
         db.safe_updates_log.insert_one(dict(result_data))

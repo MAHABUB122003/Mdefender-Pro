@@ -244,6 +244,117 @@ if (!function_exists('waf_fw_update_themes')) {
     }
 }
 
+if (!function_exists('waf_fw_build_probe_headers')) {
+    function waf_fw_build_probe_headers() {
+        $secret = (string) get_option('waf_site_token', get_option('waf_api_key', defined('AUTH_SALT') ? AUTH_SALT : 'mdefender'));
+        $ts = (string) time();
+        $sig = hash_hmac('sha256', 'mdefender-probe:' . $ts, $secret ?: 'mdefender');
+        return [
+            'User-Agent' => 'MDefender-SafeUpdate-Probe/4.5',
+            'X-MDefender-Probe' => $ts . '.' . $sig,
+        ];
+    }
+}
+
+if (!function_exists('waf_fw_verify_internal_probe')) {
+    function waf_fw_verify_internal_probe() {
+        $hdr = $_SERVER['HTTP_X_MDEFENDER_PROBE'] ?? '';
+        if (!$hdr || strpos($hdr, '.') === false) {
+            return false;
+        }
+        $parts = explode('.', $hdr, 2);
+        $ts_str = $parts[0] ?? '';
+        $sig = $parts[1] ?? '';
+        if (!ctype_digit($ts_str) || abs(time() - (int) $ts_str) > 120) {
+            return false;
+        }
+        $secret = (string) get_option('waf_site_token', get_option('waf_api_key', defined('AUTH_SALT') ? AUTH_SALT : 'mdefender'));
+        $expected = hash_hmac('sha256', 'mdefender-probe:' . $ts_str, $secret ?: 'mdefender');
+        return hash_equals($expected, $sig);
+    }
+}
+
+if (!function_exists('waf_fw_probe_failure_reason')) {
+    function waf_fw_probe_failure_reason($probe, $baseline = null) {
+        $code = (int) ($probe['http_code'] ?? 0);
+        $ep_name = (string) ($probe['endpoint'] ?? 'WordPress endpoint');
+        $is_frontend = strpos($ep_name, 'Frontend') === 0;
+        $is_hardened_nonfatal = (!$is_frontend && in_array($code, [400, 401, 403, 404], true));
+        if (($probe['status'] ?? '') !== 'healthy' || $code < 200 || $code >= 500 || ($code >= 400 && !$is_hardened_nonfatal) || !empty($probe['fatal_error'])) {
+            return $probe['error'] ?? ('Health regression detected on ' . $ep_name . ' (HTTP ' . $code . ')');
+        }
+        if (is_array($baseline)) {
+            $base_code = (int) ($baseline['http_code'] ?? 0);
+            if ($base_code > 0 && $code >= 400 && $code !== $base_code) {
+                return 'HTTP status changed from ' . $base_code . ' to ' . $code . ' on ' . $ep_name;
+            }
+            if ($is_frontend && (int) ($baseline['body_bytes'] ?? 0) > 100 && (int) ($probe['body_bytes'] ?? 0) < 20) {
+                return 'White-screen / empty response detected on ' . $ep_name;
+            }
+        }
+        return '';
+    }
+}
+
+if (!function_exists('waf_fw_activate_theme')) {
+    function waf_fw_activate_theme($theme_input) {
+        $raw = trim((string) $theme_input);
+        if ($raw === '') {
+            return ['success' => false, 'message' => 'Theme slug is required.'];
+        }
+        if (function_exists('wp_clean_themes_cache')) {
+            wp_clean_themes_cache(true);
+        }
+        $themes = wp_get_themes();
+        $resolved_slug = '';
+        if (isset($themes[$raw])) {
+            $resolved_slug = $raw;
+        } else {
+            $norm_raw = strtolower($raw);
+            $title_raw = sanitize_title($raw);
+            foreach ($themes as $slug => $theme_obj) {
+                $t_name = (string) $theme_obj->get('Name');
+                if (
+                    strtolower($slug) === $norm_raw ||
+                    sanitize_title($slug) === $title_raw ||
+                    strtolower($t_name) === $norm_raw ||
+                    sanitize_title($t_name) === $title_raw
+                ) {
+                    $resolved_slug = $slug;
+                    break;
+                }
+            }
+        }
+        if ($resolved_slug === '' || !isset($themes[$resolved_slug])) {
+            return ['success' => false, 'message' => "Theme '{$raw}' is not installed on this WordPress site."];
+        }
+        switch_theme($resolved_slug);
+        if (function_exists('wp_clean_themes_cache')) {
+            wp_clean_themes_cache(true);
+        }
+        $active_now = get_stylesheet();
+        if ($active_now !== $resolved_slug) {
+            return [
+                'success' => false,
+                'theme' => $resolved_slug,
+                'active_theme' => $active_now,
+                'message' => "WordPress kept '{$active_now}' active instead of switching to '{$resolved_slug}'."
+            ];
+        }
+        $theme_name = $themes[$resolved_slug]->get('Name') ?: $resolved_slug;
+        if (function_exists('waf_fw_sync_inventory_to_cloud')) {
+            waf_fw_sync_inventory_to_cloud();
+        }
+        return [
+            'success' => true,
+            'theme' => $theme_name,
+            'theme_slug' => $resolved_slug,
+            'status' => 'active',
+            'message' => "Theme '{$theme_name}' is now active."
+        ];
+    }
+}
+
 if (!function_exists('waf_fw_get_installed_wp_version')) {
     function waf_fw_get_installed_wp_version() {
         $version_file = ABSPATH . WPINC . '/version.php';
@@ -2178,10 +2289,7 @@ function waf_fw_handle_cloud_sync_webhook() {
                 $action_result = waf_fw_update_plugins();
             } elseif ($action === 'activate_theme' || $action === 'switch_theme') {
                 $theme_slug = sanitize_text_field($_REQUEST['theme_slug'] ?? $pushed_data['theme_slug'] ?? $_REQUEST['theme'] ?? $pushed_data['theme'] ?? $_REQUEST['id'] ?? $pushed_data['id'] ?? $_REQUEST['slug'] ?? $pushed_data['slug'] ?? '');
-                if ($theme_slug) {
-                    switch_theme($theme_slug);
-                    $action_result = ['success' => true, 'theme' => $theme_slug, 'status' => 'active'];
-                }
+                $action_result = waf_fw_activate_theme($theme_slug);
             } elseif ($action === 'update_theme') {
                 $theme_slug = sanitize_text_field($_REQUEST['theme_slug'] ?? $pushed_data['theme_slug'] ?? $_REQUEST['theme'] ?? $pushed_data['theme'] ?? $_REQUEST['id'] ?? $pushed_data['id'] ?? $_REQUEST['slug'] ?? $pushed_data['slug'] ?? '');
                 $action_result = $theme_slug
@@ -2678,6 +2786,26 @@ function waf_fw_handle_cloud_sync_webhook() {
                 $t_type = sanitize_text_field($_REQUEST['target_type'] ?? $pushed_data['target_type'] ?? 'plugin');
                 $t_slug = sanitize_text_field($_REQUEST['target_slug'] ?? $pushed_data['target_slug'] ?? '');
                 $t_file = sanitize_text_field($_REQUEST['target_file'] ?? $pushed_data['target_file'] ?? '');
+                if ($t_type === 'plugin') {
+                    if (!function_exists('get_plugins')) {
+                        require_once ABSPATH . 'wp-admin/includes/plugin.php';
+                    }
+                    $resolved_pf = waf_fw_resolve_plugin_file($t_file ?: $t_slug);
+                    if ($resolved_pf) {
+                        $t_file = $resolved_pf;
+                    }
+                } elseif ($t_type === 'theme' && $t_slug) {
+                    $installed_themes = wp_get_themes();
+                    if (!isset($installed_themes[$t_slug])) {
+                        $norm_ts = sanitize_title($t_slug);
+                        foreach ($installed_themes as $slug => $tobj) {
+                            if (strtolower($slug) === strtolower($t_slug) || sanitize_title($tobj->get('Name')) === $norm_ts) {
+                                $t_slug = $slug;
+                                break;
+                            }
+                        }
+                    }
+                }
                 $checkpoint_dir = WP_CONTENT_DIR . '/uploads/waf-backups/safety_checkpoints/';
                 $checkpoint_id = 'mdf_safe_' . date('Ymd_His') . '_' . substr(md5(uniqid()), 0, 6);
                 $target_path = '';
@@ -2735,18 +2863,21 @@ function waf_fw_handle_cloud_sync_webhook() {
                 $home_url = home_url('/');
                 $probe_endpoints = [
                     ['url' => $home_url, 'name' => 'Frontend Homepage (/)'],
-                    ['url' => admin_url(), 'name' => 'WordPress Admin (/wp-admin/)'],
+                    ['url' => admin_url('admin-ajax.php?action=heartbeat'), 'name' => 'WordPress Admin (/wp-admin/)'],
                     ['url' => home_url('/wp-json/'), 'name' => 'REST API Gateway (/wp-json/)']
                 ];
                 $probe_results = [];
-                $run_probes = function() use ($probe_endpoints) {
+                $probe_headers = waf_fw_build_probe_headers();
+                $run_probes = function() use ($probe_endpoints, $probe_headers) {
                     $results = [];
                     foreach ($probe_endpoints as $endpoint) {
                         $started_at = microtime(true);
                         $response = wp_remote_get($endpoint['url'], [
-                            'timeout' => 5,
-                            'redirection' => 0,
-                            'reject_unsafe_urls' => true
+                            'timeout' => 8,
+                            'redirection' => 3,
+                            'reject_unsafe_urls' => false,
+                            'sslverify' => false,
+                            'headers' => $probe_headers,
                         ]);
                         $latency_ms = round((microtime(true) - $started_at) * 1000);
                         if (is_wp_error($response)) {
@@ -2786,9 +2917,10 @@ function waf_fw_handle_cloud_sync_webhook() {
                     $baseline_results = $run_probes();
                     $base_time_ms = round((microtime(true) - $baseline_started_at) * 1000);
                     foreach ($baseline_results as $probe) {
-                        if (($probe['status'] ?? '') !== 'healthy' || ($probe['http_code'] ?? 0) < 200 || ($probe['http_code'] ?? 0) >= 400 || !empty($probe['fatal_error'])) {
+                        $err_msg = waf_fw_probe_failure_reason($probe);
+                        if ($err_msg !== '') {
                             $regression_detected = true;
-                            $failure_reason = 'Baseline health probes failed; update was not attempted.';
+                            $failure_reason = 'Baseline health probes failed (' . $err_msg . '); update was not attempted.';
                             break;
                         }
                     }
@@ -2805,22 +2937,16 @@ function waf_fw_handle_cloud_sync_webhook() {
                         $probe_results = $run_probes();
                         foreach ($probe_results as $index => $probe) {
                             $baseline = $baseline_results[$index] ?? [];
-                            $code = (int) ($probe['http_code'] ?? 0);
-                            $body_bytes = (int) ($probe['body_bytes'] ?? 0);
-                            $is_frontend = strpos((string) ($probe['endpoint'] ?? ''), 'Frontend') === 0;
-                            if (
-                                ($probe['status'] ?? '') !== 'healthy'
-                                || $code < 200
-                                || $code >= 400
-                                || !empty($probe['fatal_error'])
-                                || $code !== (int) ($baseline['http_code'] ?? 0)
-                                || ($is_frontend && (int) ($baseline['body_bytes'] ?? 0) > 100 && $body_bytes < 20)
-                            ) {
+                            $err_msg = waf_fw_probe_failure_reason($probe, $baseline);
+                            if ($err_msg !== '') {
                                 $regression_detected = true;
                                 $probe_results[$index]['status'] = 'failed';
-                                $failure_reason = $probe['error'] ?? ('Post-update health regression detected on ' . ($probe['endpoint'] ?? 'WordPress endpoint'));
+                                $failure_reason = $err_msg;
                                 break;
                             }
+                        }
+                        if (!$regression_detected && function_exists('waf_fw_sync_inventory_to_cloud')) {
+                            waf_fw_sync_inventory_to_cloud();
                         }
                     } else {
                         $probe_results = $baseline_results;
@@ -4571,10 +4697,7 @@ add_action('rest_api_init', function() {
                 $action_result = waf_fw_update_plugins();
             } elseif ($action === 'activate_theme' || $action === 'switch_theme') {
                 $theme_slug = sanitize_text_field($pushed_data['theme'] ?? $pushed_data['slug'] ?? $_REQUEST['theme'] ?? $_REQUEST['slug'] ?? $pushed_data['theme_slug'] ?? $_REQUEST['theme_slug'] ?? '');
-                if ($theme_slug) {
-                    switch_theme($theme_slug);
-                    $action_result = ['success' => true, 'theme' => $theme_slug, 'status' => 'active'];
-                }
+                $action_result = waf_fw_activate_theme($theme_slug);
             } elseif ($action === 'update_theme') {
                 $theme_slug = sanitize_text_field($pushed_data['theme'] ?? $pushed_data['slug'] ?? $_REQUEST['theme'] ?? $_REQUEST['slug'] ?? $pushed_data['theme_slug'] ?? $_REQUEST['theme_slug'] ?? '');
                 $action_result = $theme_slug
@@ -5404,9 +5527,8 @@ if (!function_exists('waf_fw_execute_queued_command')) {
                 return waf_fw_update_themes();
             }
             if ($action === 'activate_theme' || $action === 'switch_theme') {
-                $ts = sanitize_title($payload['theme_slug'] ?? $payload['theme'] ?? $payload['slug'] ?? '');
-                if ($ts) { switch_theme($ts); return ['success' => true, 'theme' => $ts, 'status' => 'active']; }
-                return ['success' => false, 'message' => 'Theme slug missing.'];
+                $ts = sanitize_text_field($payload['theme_slug'] ?? $payload['theme'] ?? $payload['slug'] ?? '');
+                return waf_fw_activate_theme($ts);
             }
             if ($action === 'bulk_plugins_action') {
                 $b_act = sanitize_text_field($payload['bulk_action'] ?? '');

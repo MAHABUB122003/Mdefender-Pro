@@ -48,6 +48,9 @@ class WAF_FW_Under_Attack_Shield {
         if (function_exists('is_user_logged_in') && is_user_logged_in() && function_exists('current_user_can') && current_user_can('manage_options')) {
             return false;
         }
+        if (function_exists('waf_fw_verify_internal_probe') && waf_fw_verify_internal_probe()) {
+            return false;
+        }
 
         if (get_option('waf_fw_under_attack_mode', 'no') === 'yes' || get_option('waf_under_attack_mode', 'no') === 'yes') {
             return true;
